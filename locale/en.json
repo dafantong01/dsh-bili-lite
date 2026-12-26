@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Lightweight Bilibili viewer",
+    "description": "Open \"Lightweight Bilibili viewer\" in the left sidebar. It mounts bili_video, bili_look and bili_brief only to the main sessions you select: read descriptions, AI subtitles, top comments, covers and key frames; keep per-session archives with impression-style briefs; configure frame count (default at least 4, at most 8 per video, up to 24); transcribe speech locally via DSH speech-to-text (SenseVoice, audio stays on this machine); sign in by QR code; browse history and favorites and forward a video to a bound session. On first run it prepares a local Python environment using DSH's bundled Python (about 210 MB, one-time network access). A Bilibili account QR login is required; by default the credential stays at ~/.dsh-bili-lite/cache/auth and is only sent to Bilibili's official APIs. Disabling the plugin removes its tools, panel and routes; saved archives and briefs remain."
+  }
+}
