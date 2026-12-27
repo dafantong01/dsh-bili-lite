@@ -146,6 +146,146 @@ async def _visual_scan(v, info, cid, duration, threshold=10, max_tiles=800):
     return {'sampled': len(hashes), 'changes': len(changes), 'change_times': changes, 'step_sec': step, 'threshold': threshold, 'dark_frames': sum(1 for d in darks if d)}
 
 
+def _fmt_ts(sec):
+    t = max(0, int(round(float(sec or 0))))
+    return f'{t // 3600:02d}:{(t % 3600) // 60:02d}:{t % 60:02d}'
+
+
+def _pick_contact_entries(entries, lo, hi, max_tiles):
+    """Pick at most max_tiles evenly across storyboard entries inside [lo, hi]."""
+    n = max(1, int(max_tiles or 1))
+    inside = [(float(ts), tile) for ts, tile in entries if lo <= float(ts) <= hi]
+    if not inside:
+        return []
+    if len(inside) <= n:
+        return inside
+    last = len(inside) - 1
+    idxs = sorted({round(i * last / (n - 1)) for i in range(n)}) if n > 1 else [0]
+    return [inside[i] for i in idxs]
+
+
+async def contact_sheet(bvid, from_s=None, to_s=None, max_tiles=24):
+    """Build one low-res timestamped contact sheet from Bilibili's storyboard.
+
+    Downloads only the storyboard sheets needed for the selected tiles; the
+    full 10h storyboard is never eagerly fetched for a probe.
+    """
+    from PIL import Image, ImageDraw, ImageFont
+    try:
+        max_n = max(1, min(36, int(max_tiles or 24)))
+        cred = _maybe_cred()
+        v = S.video.Video(bvid=bvid, credential=cred)
+        info = await v.get_info()
+        duration = float(info.get('duration') or 0)
+        pages = info.get('pages') or []
+        cid = info.get('cid') or ((pages or [{}])[0].get('cid') or 0)
+        if not cid:
+            return {'ok': True, 'status': 'unavailable', 'reason': '拿不到 cid', 'cells': [], 'images': [], 'durationSec': duration}
+        covered = float(pages[0].get('duration') or duration) if pages else duration
+        covered = covered or duration
+        snap = {}
+        entries = []
+        last_err = None
+        for attempt in range(2):
+            try:
+                snap = await v.get_video_snapshot(cid=cid, json_index=True, pvideo=False) or {}
+                last_err = None
+            except Exception as e:
+                snap, last_err = {}, e
+            entries = S._snapshot_entries(snap, covered)
+            if not entries:
+                entries = await S._entries_from_pvdata(snap)
+            if entries and (snap.get('image') or []):
+                break
+            if attempt < 1:
+                await asyncio.sleep(0.4)
+        base = {'ok': True, 'durationSec': duration, 'coveredSec': covered, 'pages': len(pages), 'coveragePartial': covered < duration - 1, 'cells': [], 'images': []}
+        if not entries or not (snap.get('image') or []):
+            return {**base, 'status': 'unavailable', 'reason': '故事板不可用或为空' + (': ' + str(last_err) if last_err else '')}
+        lo = max(0.0, float(from_s)) if from_s is not None else 0.0
+        hi = min(covered, float(to_s)) if to_s is not None else covered
+        if hi <= lo:
+            return {**base, 'status': 'unavailable', 'reason': '请求范围不在故事板覆盖范围内（故事板通常只覆盖第 1P）'}
+        chosen = _pick_contact_entries(entries, lo, hi, max_n)
+        if not chosen:
+            return {**base, 'status': 'unavailable', 'reason': '该时间范围内没有故事板画面'}
+        sheets = snap.get('image') or []
+        tw = int(snap.get('img_x_size') or 480)
+        th = int(snap.get('img_y_size') or 270)
+        cell_w, cell_h, label_h, gap = 320, 180, 22, 3
+        cols = 4 if len(chosen) <= 16 else 6
+        rows = max(1, -(-len(chosen) // cols))
+        canvas = Image.new('RGB', (cols * (cell_w + gap) + gap, rows * (cell_h + label_h + gap) + gap), (15, 23, 42))
+        draw = ImageDraw.Draw(canvas)
+        try:
+            font = ImageFont.truetype('arial.ttf', 15)
+        except Exception:
+            try:
+                font = ImageFont.load_default()
+            except Exception:
+                font = None
+        cache = {}
+        cells = []
+        hashes = []
+        failed = 0
+
+        async def load_sheet(no):
+            if no not in cache:
+                if no < 0 or no >= len(sheets):
+                    raise RuntimeError('storyboard sheet out of range')
+                raw = await S._fetch_bytes(sheets[no], S._image_headers())
+                cache[no] = Image.open(io.BytesIO(raw)).convert('RGB')
+            return cache[no]
+
+        first = await load_sheet(0)
+        cap = max(1, first.width // tw) * max(1, first.height // th)
+        for ts, tile in chosen:
+            try:
+                sheet_no, pos = divmod(int(tile), cap)
+                sheet = await load_sheet(sheet_no)
+                scols = max(1, sheet.width // tw)
+                col, row = pos % scols, pos // scols
+                if (row + 1) * th > sheet.height or (col + 1) * tw > sheet.width:
+                    raise RuntimeError('storyboard tile out of bounds')
+                tile_img = sheet.crop((col * tw, row * th, (col + 1) * tw, (row + 1) * th)).convert('RGB')
+                g = tile_img.convert('L').resize((9, 8), Image.LANCZOS)
+                px = list(g.getdata())
+                bits = 0
+                for rr in range(8):
+                    base_i = rr * 9
+                    for cc in range(8):
+                        bits = (bits << 1) | (1 if px[base_i + cc] > px[base_i + cc + 1] else 0)
+                tile_img = tile_img.resize((cell_w, cell_h), Image.LANCZOS)
+            except Exception:
+                failed += 1
+                continue
+            idx = len(cells)
+            r, c = divmod(idx, cols)
+            x = gap + c * (cell_w + gap)
+            y = gap + r * (cell_h + label_h + gap)
+            canvas.paste(tile_img, (x, y))
+            draw.rectangle([x, y + cell_h, x + cell_w - 1, y + cell_h + label_h - 1], fill=(15, 23, 42))
+            if font is not None:
+                draw.text((x + 7, y + cell_h + 2), _fmt_ts(ts), fill=(248, 250, 252), font=font)
+            hashes.append(bits)
+            cells.append({'index': idx, 'row': r, 'col': c, 'timeSec': round(float(ts), 1), 'timeText': _fmt_ts(ts)})
+        if not cells:
+            return {**base, 'status': 'unavailable', 'reason': '联络表画面全部取数失败', 'failed': failed}
+        out = io.BytesIO()
+        canvas.save(out, format='JPEG', quality=86, optimize=True)
+        pairs = max(0, len(hashes) - 1)
+        near = sum(1 for i in range(1, len(hashes)) if bin(hashes[i] ^ hashes[i - 1]).count('1') <= 4)
+        return {
+            **base, 'status': 'ok', 'mimeType': 'image/jpeg',
+            'images': [{'mimeType': 'image/jpeg', 'data': base64.b64encode(out.getvalue()).decode('ascii')}],
+            'cells': cells, 'range': [lo, hi], 'requestedTiles': len(chosen), 'failed': failed,
+            'repeatSignal': {'adjacentPairs': pairs, 'nearRepeats': near, 'ratio': round(near / pairs, 3) if pairs else None},
+            'note': '联络表每格左下角有 HH:MM:SS 时间码；用 bili_look 的 at 指定时间点取高清帧。故事板通常只覆盖第 1P，coveragePartial 为 true 时要如实说明画面覆盖范围。',
+        }
+    except Exception as e:
+        return {'ok': False, 'error': type(e).__name__ + ': ' + str(e)}
+
+
 def _maybe_cred():
     """Prefer a saved credential; fall back to an anonymous one so public fields still work."""
     try:
@@ -506,6 +646,9 @@ async def main():
                 emit({'ok': False, 'error': 'bili_frames 没有返回任何画面'})
                 return
             emit({'ok': True, 'text': '\n'.join(texts), 'images': images})
+        elif cmd == 'contact_sheet':
+            res = await contact_sheet(args['bvid'], args.get('from'), args.get('to'), int(args.get('maxTiles') or 24))
+            emit(res)
         elif cmd == 'cover':
             parts = await S.bili_cover(args['bvid'])
             texts, images = parts_to_json(parts)

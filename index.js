@@ -2,7 +2,7 @@
 // 轻量 B 站“看片”插件：3 个只读工具 + 侧边栏 UI 的同源接口 + 归档/缓存管理。
 // 取数来自随附的第三方 MIT 组件（许可见 python/LICENSE-bilibili-mcp.txt 与 LICENSE-c1overzz.txt）。
 // 设计见项目档案《dsh-bili-lite：B站轻量看片插件设计》。
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, rmSync, copyFileSync, appendFileSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, rmSync, copyFileSync, appendFileSync, unlinkSync, renameSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -10,8 +10,16 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { loadHostDeps } from './lib/hostdeps.mjs'
 import { loginStart, loginPoll, saveCredential, renderQrPng, hardenDir } from './lib/login.mjs'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { bootstrapVenv, checkVenvReady, readSetupState } from './lib/bootstrap.mjs'
+import {
+  WATCH_DEFAULTS, WATCH_LIMITS, normalizeWatchPrefs, validateWatchPrefs,
+  classifyVideoTier, chooseWatchMode, shouldAutoTranscribe, pageText, pageLines, sliceByGrapheme, splitGraphemes,
+  graphemeLength, sanitizeWellFormed, isWellFormedText, encodeCursor, decodeCursor,
+} from './lib/watch-policy.mjs'
+import {
+  defaultBriefPresets, normalizeBriefPresets, validateBriefPresets, BRIEF_PRESET_LIMITS,
+} from './lib/brief-presets.mjs'
 
 const execFileP = promisify(execFile)
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -77,12 +85,36 @@ function validateFramePrefs(input) {
   if (min > max) return { ok: false, error: '最少取帧数不能大于最多取帧数' }
   return { ok: true, value: { minFrames: min, maxFrames: max } }
 }
-function loadFramePrefs() {
-  try { return normalizeFramePrefs(JSON.parse(readFileSync(PREFS_FILE, 'utf8'))) } catch { return { ...DEFAULT_FRAME_PREFS } }
+function loadPrefs() {
+  let raw = {}
+  try { raw = JSON.parse(readFileSync(PREFS_FILE, 'utf8')) || {} } catch { raw = {} }
+  let watchSrc = raw?.watch ?? raw?.watchPrefs
+  // v0.1.1 migration: the old default of 6 HD frames made long drama viewing too sparse; bump only the untouched old default.
+  if (watchSrc && typeof watchSrc === 'object' && raw.watchVersion !== 2 && Number(watchSrc.detailFramesPerBatch) === 6) {
+    watchSrc = { ...watchSrc, detailFramesPerBatch: WATCH_DEFAULTS.detailFramesPerBatch }
+  }
+  return {
+    frame: normalizeFramePrefs(raw),
+    watch: normalizeWatchPrefs(watchSrc),
+    presets: normalizeBriefPresets(raw?.briefPresets),
+  }
 }
-function saveFramePrefs(prefs) {
+function savePrefs(frame, watch, presets) {
   mkdirSync(CACHE, { recursive: true })
-  writeFileSync(PREFS_FILE, JSON.stringify({ ...prefs, updatedAt: new Date().toISOString() }, null, 2), 'utf8')
+  let resolvedPresets = presets
+  if (resolvedPresets === undefined) {
+    try { resolvedPresets = JSON.parse(readFileSync(PREFS_FILE, 'utf8'))?.briefPresets } catch { resolvedPresets = undefined }
+  }
+  const payload = {
+    ...normalizeFramePrefs(frame),
+    watch: normalizeWatchPrefs(watch),
+    watchVersion: 2,
+    briefPresets: normalizeBriefPresets(resolvedPresets),
+    updatedAt: new Date().toISOString(),
+  }
+  const tmp = PREFS_FILE + '.tmp-' + process.pid + '-' + Date.now()
+  writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8')
+  try { renameSync(tmp, PREFS_FILE) } catch (e) { try { unlinkSync(tmp) } catch { } ; throw e }
 }
 
 function log(msg) {
@@ -138,7 +170,7 @@ function ensureRuntime() {
 function friendlyAuthError(s) {
   const t = String(s || '')
   if (/未登录|bili_login|请先登录|扫码登录/.test(t)) return '需要登录：请在侧边栏「轻量看B站 → 设置」里扫码登录'
-  return t.slice(0, 300)
+  return safeSlice(t, 300)
 }
 
 function normBvid(raw) {
@@ -170,12 +202,12 @@ async function runPy(cmd, args, timeoutMs = 180000) {
       timeout: timeoutMs, maxBuffer: 96 * 1024 * 1024, windowsHide: true,
     })
     const r = parseMarker(stdout)
-    if (!r) return { ok: false, error: 'no result from python: ' + String(stdout || '').slice(-300) }
+    if (!r) return { ok: false, error: 'no result from python: ' + safeTail(stdout || '', 300) }
     return r
   } catch (e) {
     const out = parseMarker(e.stdout || '')
     if (out) return out
-    return { ok: false, error: 'python failed: ' + (e.message || String(e)) + ' ' + String(e.stderr || '').slice(-300) }
+    return { ok: false, error: 'python failed: ' + safeSlice(e.message || String(e), 300) + ' ' + safeTail(e.stderr || '', 300) }
   }
 }
 
@@ -213,9 +245,43 @@ function pickAutoFrameTimes(changeTimes, duration, targetCount, extra = 2) {
   return uniq
 }
 
+// ---------- text paging helpers ----------
+function hashText(text) {
+  return createHash('sha256').update(String(text ?? '')).digest('hex').slice(0, 16)
+}
+function subtitleSourceSig(lines) {
+  const arr = Array.isArray(lines) ? lines : []
+  return hashText(JSON.stringify(arr.map((l) => ({ from: l?.from, to: l?.to, text: String(l?.text ?? '') }))))
+}
+function graphemeCountOfLines(lines) {
+  let n = 0
+  for (const ln of Array.isArray(lines) ? lines : []) n += graphemeLength(ln?.text ?? '')
+  return n
+}
+function asrSourceSig(segments) {
+  return hashText(JSON.stringify((Array.isArray(segments) ? segments : []).map((s) => ({ from: s?.from, to: s?.to, text: String(s?.text ?? '') }))))
+}
+function normalizeAsrSegments(segments) {
+  return (Array.isArray(segments) ? segments : []).map((s) => ({ from: s?.from, to: s?.to, text: sanitizeWellFormed(s?.text ?? '') }))
+}
+function pageMeta({ shownChars, totalChars, done, shownLines, totalLines, shownSegments, totalSegments }) {
+  const p = { shownChars, totalChars, done }
+  if (shownLines !== undefined) { p.shownLines = shownLines; p.totalLines = totalLines }
+  if (shownSegments !== undefined) { p.shownSegments = shownSegments; p.totalSegments = totalSegments }
+  return p
+}
+function safeSlice(s, n) {
+  const gs = splitGraphemes(sanitizeWellFormed(String(s ?? '')))
+  return gs.slice(0, Math.max(1, Math.floor(Number(n) || 1))).join('')
+}
+function safeTail(s, n) {
+  const gs = splitGraphemes(sanitizeWellFormed(String(s ?? '')))
+  return gs.slice(-Math.max(1, Math.round(Number(n) || 1))).join('')
+}
+
 // ---------- archive ----------
 function slugTitle(t) {
-  const s = String(t || 'untitled').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 20)
+  const s = sliceByGrapheme(sanitizeWellFormed(String(t || 'untitled')).replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim(), 20).text
   return s || 'untitled'
 }
 function monthKey(d = new Date()) {
@@ -384,11 +450,14 @@ const imageOutput = {
 }
 
 const CUT = { desc: 2000, comment: 300, subtitle: 20000 }
-const BRIEF_GUIDANCE = { section: 'dsh-bili-lite-brief', order: 'MCP_SERVERS', text: '【dsh-bili-lite 简报约定】只要用 bili_video 或 bili_look 看过/听过一条 B 站视频，本会话就必须在了解内容后主动调用 bili_brief(bvid, markdown) 写一份简报，存进该视频在本会话的归档（每个会话只写自己的归档）。格式：简体中文，第一人称“我”，像观后感而不是流水账或会议纪要，以自然段落为主；必须包含：①开头一句话观感/态度，有温度；②它到底讲了什么——用自己的话保住原义、核心观点、关键例子、数字与结论，引用原话用 > 并带时间戳如 [03:12]；③情绪与风格——情绪曲线、语气用词、节奏留白、画面与配乐调性，看到的/听到的/推测的分开写；④手法拆解 3–5 点（叙事结构、镜头与剪辑节奏、标题封面包装等真正起作用的点）；⑤我能学什么——落到具体剪辑动作，最多 3 条；⑥存疑与证据边界——没字幕、没看画面、没听到音频或歌词是机器识别有错字，都如实写明，不编造。十分钟内的视频约 500–800 字，更长的分节写。用户明确只要速查记录时从其要求，但仍须标明证据范围。' }
+const BRIEF_GUIDANCE = { section: 'dsh-bili-lite-brief', order: 'MCP_SERVERS', text: '【dsh-bili-lite 简报约定】看过视频后，请调用 bili_brief 写一份给人看的简报。不要硬套固定模板：可先调用 bili_brief(bvid)（不带 markdown）查看可用的简报格式预设，挑一个适合这条视频的 preset；也可以不选 preset，按自己的理解自由写。搞笑/娱乐/音乐短视频就写笑点、氛围或推荐，不要硬把段子拆成手法论文；剧情/知识/教程等有相应价值时再用对应预设。引用原话请带时间戳；没看全、没听清、字幕/转写可能错字要如实说明；不要编造没看到的画面或没听到的声音。' }
 
 export function apply(ctx) {
   ensureLayout()
-  let framePrefs = loadFramePrefs()
+  const loadedPrefs = loadPrefs()
+  let framePrefs = loadedPrefs.frame
+  let watchPrefs = loadedPrefs.watch
+  let briefPresets = loadedPrefs.presets
   ensureRuntime()
   cleanupNow()
   const authState = { loggedIn: null, username: '', uid: '' } // null = unknown; username/uid filled by checkAuth()
@@ -401,7 +470,7 @@ export function apply(ctx) {
     authState.loggedIn = ok
     authState.username = ok ? String(j.username || '') : ''
     authState.uid = ok ? String(j.uid || '') : ''
-    return { loggedIn: ok, username: authState.username, uid: authState.uid, detail: raw.replace(/bili_login/g, '面板扫码登录').slice(0, 300) || String(r.error || '') }
+    return { loggedIn: ok, username: authState.username, uid: authState.uid, detail: safeSlice(raw.replace(/bili_login/g, '面板扫码登录'), 300) || String(r.error || '') }
   }
   let cleanupTimer = null
   try { cleanupTimer = setInterval(() => { try { cleanupNow() } catch { } }, 24 * 3600e3); cleanupTimer.unref?.() } catch { }
@@ -410,61 +479,147 @@ export function apply(ctx) {
   // diagnostic: which local speech-to-text providers does the Host expose? (logged once)
   try { const t = setTimeout(() => { try { const st = ctx.get('speechToText'); if (st?.snapshot) { const s = st.snapshot(); log('speechToText providers: ' + JSON.stringify(s.providers.map((p) => ({ id: String(p.id), name: p.name, location: p.location, phase: p.preparation?.phase })))) } else log('speechToText service not available') } catch (e) { log('speechToText probe failed: ' + (e?.message || e)) } }, 3000); t.unref?.() } catch { }
 
-  // Local audio transcription via the Host's speechToText service (the same registry realvoice uses for SenseVoice).
-  async function runAsr(bvid, exec) {
+  // Background/incremental ASR: bili_video returns immediately; audio pages can be read as they become ready.
+  const ASR_VERSION = 2
+  const asrJobs = new Map()
+  function readAsrCache(bvid) {
+    try {
+      const c = JSON.parse(readFileSync(join(TRANS, bvid + '.asr.json'), 'utf8'))
+      if (c && c.text != null && c.v === ASR_VERSION && (Date.now() - Number(c.at || 0)) < TTL_MS.transcripts) return c
+    } catch { }
+    return null
+  }
+  function readPartialAsr(bvid) {
+    try {
+      const c = JSON.parse(readFileSync(join(TRANS, bvid + '.asr.partial.json'), 'utf8'))
+      if (c && c.v === ASR_VERSION && Array.isArray(c.segments) && (Date.now() - Number(c.at || 0)) < TTL_MS.transcripts) return c
+    } catch { }
+    return null
+  }
+  function writePartialAsr(bvid, job) {
+    try {
+      writeFileSync(join(TRANS, bvid + '.asr.partial.json'), JSON.stringify({ v: ASR_VERSION, partial: true, at: Date.now(), bvid, seconds: job.seconds || 0, segments: job.segments, text: job.text || '', done: job.done || 0, total: job.total || 0 }), 'utf8')
+    } catch { }
+  }
+  function probeAsrProvider() {
     const service = ctx.get ? ctx.get('speechToText') : null
     if (!service || typeof service.snapshot !== 'function') return { status: 'unavailable', engine: 'none', reason: '宿主 speechToText 服务不可用：请在 DSH 开启语音输入（本机 SenseVoice）' }
-    let snap; try { snap = service.snapshot() } catch (e) { return { status: 'error', error: '读取语音服务状态失败：' + (e?.message || e) } }
+    let snap; try { snap = service.snapshot() } catch (e) { return { status: 'error', engine: 'none', error: '读取语音服务状态失败：' + safeSlice(String(e?.message || e), 200) } }
     const providers = Array.isArray(snap?.providers) ? snap.providers : []
     const locals = providers.filter((p) => p.location === 'host-local' || p.location === 'local')
     const p = locals.find((x) => /sensevoice/i.test(String(x.id))) || locals[0] || null
-    if (!p) return { status: 'unavailable', engine: 'none', reason: '没有已注册的本机语音识别 provider：请在 DSH「模型管理 → 语音识别」确认本机 SenseVoice 已启用', providers: providers.map((x) => ({ id: String(x.id), location: x.location })) }
+    if (!p) return { status: 'unavailable', engine: 'none', reason: '没有已注册的本机语音识别 provider：请在 DSH「模型管理 → 语音识别」确认本机 SenseVoice 已启用' }
     const phase = p.preparation?.phase || 'unprepared'
-    if (phase === 'failed') return { status: 'error', engine: 'sensevoice', phase, error: '语音模型准备失败：' + String(p.preparation?.message || 'unknown').slice(0, 260) }
+    if (phase === 'failed') return { status: 'error', engine: 'sensevoice', phase, error: '语音模型准备失败：' + safeSlice(String(p.preparation?.message || 'unknown'), 200) }
     if (phase === 'unavailable') return { status: 'unavailable', engine: 'sensevoice', phase, reason: '本机语音识别不可用：' + String(p.preparation?.reason || '') }
     if (!['ready', 'standby', 'waking'].includes(phase)) {
-      // kick off host-side preparation (first time may download the ~239MB model) and report progress without blocking
-      if (['unprepared', 'cancelled'].includes(phase) || !p.preparation) { try { service.prepare(String(p.id)) } catch (e) { return { status: 'error', engine: 'sensevoice', error: '启动语音模型准备失败：' + (e?.message || e) } } }
+      if (['unprepared', 'cancelled'].includes(phase) || !p.preparation) { try { service.prepare(String(p.id)) } catch (e) { return { status: 'error', engine: 'sensevoice', error: '启动语音模型准备失败：' + safeSlice(String(e?.message || e), 200) } } }
       const prep = p.preparation || {}
-      const pending = { status: 'preparing', engine: 'sensevoice', providerId: String(p.id), provider: p.name || '', phase: prep.phase || phase, note: '本机语音识别模型尚未就绪（首次约需下载 239MB）；已请求宿主开始准备，请稍后再次调用 bili_look 的 audio。' }
-      if (prep.totalBytes) pending.progress = { doneBytes: prep.completedBytes || 0, totalBytes: prep.totalBytes }
-      return pending
+      return { status: 'preparing', engine: 'sensevoice', providerId: String(p.id), provider: p.name || '', phase: prep.phase || phase, note: '本机语音识别模型尚未就绪（首次约需下载 239MB）；已请求宿主开始准备，稍后再看 audio。', ...(prep.totalBytes ? { progress: { doneBytes: prep.completedBytes || 0, totalBytes: prep.totalBytes } } : {}) }
     }
-    const cacheFile = join(TRANS, bvid + '.asr.json')
-    const ASR_VERSION = 2 // v2: ~7-12s chunks (v1 was 16-26s)
-    try {
-      const c = JSON.parse(readFileSync(cacheFile, 'utf8'))
-      if (c && c.text != null && c.v === ASR_VERSION && (Date.now() - Number(c.at || 0)) < TTL_MS.transcripts) {
-        return { status: 'ok', engine: 'sensevoice-small', providerId: String(p.id), provider: p.name || 'SenseVoiceSmall', segments: c.segments || [], text: c.text, seconds: c.seconds, cached: true, note: '本机 SenseVoiceSmall 识别（DSH speechToText）；按静音切成约 7–12 秒的段，时间戳为段级；歌词/歌声可能错词。' }
-      }
-    } catch { }
+    return { status: 'ready', service, p }
+  }
+  function asrPublic(job) {
+    return {
+      status: job.state === 'done' ? 'ok' : job.state === 'error' ? 'error' : 'preparing', engine: 'sensevoice-small', source: 'local-asr',
+      providerId: String(job.p?.id || ''), provider: job.p?.name || 'SenseVoiceSmall',
+      progress: { done: Number(job.done) || 0, total: Number(job.total) || 0, state: job.state, phase: job.phase || 'transcribing' },
+      ...(job.error ? { error: job.error } : {}),
+      note: '本机 SenseVoiceSmall 识别（DSH speechToText）；按静音切成约 7–12 秒的段，时间戳为段级；歌词/歌声可能错词。',
+    }
+  }
+  async function runAsrWorker(job, bvid) {
     let meta = null
     try {
+      job.phase = 'getting_audio'
       const r = await runPy('audio_chunks', { bvid }, 360000)
-      if (!r.ok) return { status: 'error', error: '取音频/解码失败：' + String(r.error || 'unknown').slice(0, 260) }
+      if (!r.ok) throw new Error('取音频/解码失败：' + safeSlice(String(r.error || 'unknown'), 200))
       meta = JSON.parse(r.text || '{}')
-    } catch (e) { return { status: 'error', error: '取音频/解码失败：' + String(e?.message || e).slice(0, 260) } }
-    const chunks = Array.isArray(meta.chunks) ? meta.chunks : []
-    if (!chunks.length) { try { rmSync(meta.dir, { recursive: true, force: true }) } catch { } return { status: 'error', error: '音频切段为空' } }
-    const segments = []; const texts = []
-    try {
-      for (const ch of chunks) {
+      const chunks = Array.isArray(meta.chunks) ? meta.chunks : []
+      if (!chunks.length) throw new Error('音频切段为空')
+      job.seconds = Number(meta.seconds) || 0
+      job.total = chunks.length
+      job.phase = 'transcribing'
+      const startAt = Math.min(Number(job.done) || 0, chunks.length)
+      for (let i = startAt; i < chunks.length; i++) {
+        const ch = chunks[i]
         const buf = readFileSync(ch.path)
-        const spec = service.resolve({ audio: new Uint8Array(buf), providerId: p.id, language: 'auto' })
-        const timeout = AbortSignal.timeout(180000)
-        const sig = exec?.signal ? AbortSignal.any([exec.signal, timeout]) : timeout
-        const tr = await service.transcribe(spec, sig)
+        const spec = job.service.resolve({ audio: new Uint8Array(buf), providerId: job.p.id, language: 'auto' })
+        const tr = await job.service.transcribe(spec, AbortSignal.timeout(180000))
         const text = String(tr?.text || '').trim()
-        if (text) { segments.push({ from: ch.from, to: ch.to, text }); texts.push(text) }
+        if (text) { job.segments.push({ from: ch.from, to: ch.to, text }); job.texts.push(text) }
+        job.done = i + 1
+        job.text = job.texts.join('\n')
+        if (job.done === 1 || job.done % 10 === 0 || job.done === chunks.length) writePartialAsr(bvid, job)
       }
+      job.state = 'done'
+      try {
+        writeFileSync(join(TRANS, bvid + '.asr.json'), JSON.stringify({ v: ASR_VERSION, at: Date.now(), bvid, engine: 'sensevoice-small', seconds: job.seconds, segments: job.segments, text: job.text }), 'utf8')
+        try { unlinkSync(join(TRANS, bvid + '.asr.partial.json')) } catch { }
+      } catch { }
     } catch (e) {
-      return { status: 'error', error: '语音识别失败：' + String(e?.message || e).slice(0, 300) }
+      job.state = 'error'
+      job.error = safeSlice(String(e?.message || e), 300)
+      writePartialAsr(bvid, job)
     } finally {
-      try { rmSync(meta.dir, { recursive: true, force: true }) } catch { }
+      if (meta?.dir) { try { rmSync(meta.dir, { recursive: true, force: true }) } catch { } }
     }
-    const full = texts.join('\n')
-    try { writeFileSync(cacheFile, JSON.stringify({ v: ASR_VERSION, at: Date.now(), bvid, engine: 'sensevoice-small', seconds: meta.seconds, segments, text: full }), 'utf8') } catch { }
-    return { status: 'ok', engine: 'sensevoice-small', providerId: String(p.id), provider: p.name || 'SenseVoiceSmall', seconds: meta.seconds, segments, text: full, note: '本机 SenseVoiceSmall 识别（DSH speechToText）；按静音切成约 7–12 秒的段，时间戳为段级；歌词/歌声可能错词。' }
+  }
+  function ensureAsrJob(bvid) {
+    const cache = readAsrCache(bvid)
+    if (cache) return { kind: 'cache', cache }
+    const existing = asrJobs.get(bvid)
+    if (existing) return { kind: 'job', job: existing }
+    const prov = probeAsrProvider()
+    if (prov.status !== 'ready') return { kind: 'status', value: prov }
+    const partial = readPartialAsr(bvid) || {}
+    const segments = Array.isArray(partial.segments) ? partial.segments : []
+    const job = {
+      state: 'running', phase: 'transcribing', done: Number(partial.done) || 0, total: Number(partial.total) || 0,
+      segments: [...segments], texts: segments.map((s) => String(s?.text || '')), text: partial.text || '', seconds: partial.seconds || 0,
+      service: prov.service, p: prov.p, startedAt: Date.now(), error: '',
+    }
+    asrJobs.set(bvid, job)
+    runAsrWorker(job, bvid).catch(() => { })
+    return { kind: 'job', job }
+  }
+  function asrCompactStatus(bvid) {
+    const res = ensureAsrJob(bvid)
+    if (res.kind === 'status') return { ...res.value, source: 'local-asr' }
+    if (res.kind === 'cache') {
+      return { status: 'ok', engine: 'sensevoice-small', source: 'local-asr', ready: true, totalSegments: (res.cache.segments || []).length, totalChars: graphemeLength(res.cache.text || ''), cached: true, note: '本机语音转写已就绪；可调用 bili_look 的 audio 读取（自动分页）。' }
+    }
+    const job = res.job
+    return { ...asrPublic(job), ...(job.state === 'done' ? { ready: true } : { note: job.state === 'error' ? job.error : '正在后台转写本机语音（已转 ' + (job.done || 0) + '/' + (job.total || 0) + ' 段）；可先看画面，稍后再调用 bili_look 的 audio 获取已转部分。' }) }
+  }
+  function getAudioPage(bvid, range = null) {
+    const hasRange = Array.isArray(range) && range.length === 2 && Number.isFinite(Number(range[0])) && Number.isFinite(Number(range[1]))
+    const rng = hasRange ? [Number(range[0]), Number(range[1])] : null
+    const scoped = (lines) => (rng ? lines.filter((s) => Number(s.to) >= rng[0] && Number(s.from) <= rng[1]) : lines)
+    const res = ensureAsrJob(bvid)
+    if (res.kind === 'status') return { ...res.value, source: 'local-asr' }
+    if (res.kind === 'cache') {
+      const c = res.cache
+      return packAudioFirstPage({ status: 'ok', engine: 'sensevoice-small', providerId: 'sensevoice-local', provider: 'SenseVoiceSmall', seconds: c.seconds, segments: c.segments || [], text: c.text || '', cached: true, note: '本机 SenseVoiceSmall 识别（DSH speechToText）；按静音切成约 7–12 秒的段，时间戳为段级；歌词/歌声可能错词。' }, bvid, rng)
+    }
+    const job = res.job
+    if (job.state === 'error') return { ...asrPublic(job), status: 'error', error: job.error || '语音识别失败' }
+    if (job.state === 'done') {
+      const full = { status: 'ok', engine: 'sensevoice-small', providerId: String(job.p.id), provider: job.p.name || 'SenseVoiceSmall', seconds: job.seconds, segments: job.segments, text: job.text, note: '本机 SenseVoiceSmall 识别（DSH speechToText）；按静音切成约 7–12 秒的段，时间戳为段级；歌词/歌声可能错词。' }
+      return packAudioFirstPage(full, bvid, rng)
+    }
+    if (job.segments.length) {
+      const full = normalizeAsrSegments(job.segments)
+      const all = scoped(full)
+      const totalChars = graphemeCountOfLines(all)
+      const page = pageLines(all, watchPrefs.subtitleCharsPerPage, { line: 0, offset: 0 })
+      return {
+        ...asrPublic(job), status: 'ok', partial: true, ...(rng ? { range: rng } : {}), segments: page.lines, text: page.lines.map((s) => s.text).join('\n'),
+        page: pageMeta({ shownChars: graphemeCountOfLines(page.lines), totalChars, done: page.done, shownSegments: page.lines.length, totalSegments: all.length }),
+        note: '本机语音转写仍在后台进行（已转 ' + (job.done || 0) + '/' + (job.total || 0) + ' 段）；以上是目前已转好的部分' + (rng ? '（只列所选时间段）' : '') + '，稍后再调用 audio 可取到更多（部分结果暂不提供 nextCursor）。',
+      }
+    }
+    return { ...asrPublic(job), status: 'preparing', ...(rng ? { range: rng } : {}), note: '正在后台转写本机语音（已转 ' + (job.done || 0) + '/' + (job.total || 0) + ' 段）；可先看画面，稍后再调用 bili_look 的 audio。' }
   }
 
   // Wake/obtain the Agent object for a session so a forwarded user message can be queued (same route whalemeeting uses).
@@ -482,13 +637,209 @@ export function apply(ctx) {
   const disposers = []
   const specs = []
   const attached = new Map() // sessionId -> tool disposers
+  const keyLocks = new Map() // `${sid}|${bvid}` -> promise chain; serializes state/额度 updates across concurrent tool calls
+  async function withKeyLock(key, fn) {
+    const prev = keyLocks.get(key) || Promise.resolve()
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    const chained = prev.catch(() => { }).then(() => gate)
+    keyLocks.set(key, chained)
+    await prev.catch(() => { })
+    try { return await fn() } finally {
+      release()
+      if (keyLocks.get(key) === chained) keyLocks.delete(key)
+    }
+  }
   ctx.effect(() => () => { if (cleanupTimer) { clearInterval(cleanupTimer); cleanupTimer = null } for (const d of disposers.splice(0)) { try { d() } catch { } } for (const sid of [...attached.keys()]) detachAgent(sid) }, 'dsh-bili-lite: dispose')
   const tool = (spec) => { specs.push(spec) }
+
+  function readStateFile(sid, bvid) {
+    try { return JSON.parse(readFileSync(join(STATE, sid + '_' + bvid + '.json'), 'utf8')) || {} } catch { return {} }
+  }
+  function writeStateFile(sid, bvid, state) {
+    try { writeFileSync(join(STATE, sid + '_' + bvid + '.json'), JSON.stringify(state), 'utf8') } catch { }
+  }
+
+  function packAudioFirstPage(audio, bvid, range = null) {
+    if (!audio || audio.status !== 'ok' || !Array.isArray(audio.segments)) return audio
+    const full = normalizeAsrSegments(audio.segments)
+    const sourceSig = asrSourceSig(full)
+    const all = Array.isArray(range) && range.length === 2 ? full.filter((s) => Number(s.to) >= Number(range[0]) && Number(s.from) <= Number(range[1])) : full
+    const totalChars = graphemeCountOfLines(all)
+    const page = pageLines(all, watchPrefs.subtitleCharsPerPage, { line: 0, offset: 0 })
+    const shownChars = graphemeCountOfLines(page.lines)
+    const out = {
+      ...audio, source: 'local-asr',
+      ...(Array.isArray(range) && range.length === 2 ? { range: [Number(range[0]), Number(range[1])] } : {}),
+      segments: page.lines,
+      text: page.lines.map((s) => s.text).join('\n'),
+      truncated: !page.done,
+      page: pageMeta({ shownChars, totalChars, done: page.done, shownSegments: page.lines.length, totalSegments: all.length }),
+    }
+    if (page.next) out.nextCursor = encodeCursor({ v: 1, bvid, field: 'transcript', sourceSig, ...(Array.isArray(range) && range.length === 2 ? { range: [Number(range[0]), Number(range[1])] } : {}), line: page.next.line, offset: page.next.offset })
+    if (Array.isArray(range) && range.length === 2 && !all.length) out.note = '这个时间段里没有转写内容（口播可能很少或只有音乐）；转写文本只覆盖有语音的片段。'
+    return out
+  }
+
+  async function saveImagesForModel(images, exec) {
+    const attachments = ctx.get('attachments'); const llm = ctx.get('llm')
+    let canImage = false
+    if (attachments?.saveImages && llm?.resolveModelInfo) {
+      try {
+        const routed = exec?.agent?.session?.requestHeader?.()?.config
+        const provider = routed?.provider ?? exec?.agent?.options?.provider
+        const model = routed?.model ?? exec?.agent?.options?.model
+        const info = await llm.resolveModelInfo(provider, model, exec?.signal)
+        canImage = Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
+      } catch { canImage = false }
+    }
+    if (!canImage) return { ok: false, reason: '当前模型不支持图片输入或 attachments/llm 服务不可用' }
+    try {
+      const refs = await attachments.saveImages((images || []).map((x) => ({ data: Buffer.isBuffer(x.data) ? x.data : Buffer.from(x.data, 'base64'), mediaType: x.mediaType || x.mimeType || 'image/jpeg' })))
+      return { ok: true, refs }
+    } catch (e) { return { ok: false, reason: 'saveImages failed: ' + safeSlice(String(e?.message || e), 200) } }
+  }
+
+  function markSubtitlePage(st, range, pageDone, opts = {}) {
+    if (!st.watch || typeof st.watch !== 'object') st.watch = {}
+    const w = st.watch
+    const key = String(opts.sourceSig || '') + ':' + Number(opts.startLine || 0) + ':' + Number(opts.startOffset || 0)
+    if (Array.isArray(range) && range.length === 2) {
+      w.windowSubtitlePagesRead = (Number(w.windowSubtitlePagesRead) || 0) + 1
+      const b = (Array.isArray(w.batches) ? w.batches : []).find((x) => x.from === range[0] && x.to === range[1])
+      if (b) {
+        if (!Array.isArray(b.pageKeys)) b.pageKeys = []
+        if (!b.pageKeys.includes(key)) { b.pageKeys.push(key); b.subtitlePages = (Number(b.subtitlePages) || 0) + 1 }
+        if (pageDone) b.subtitleDone = true
+      }
+    } else {
+      if (!Array.isArray(w.subtitlePageKeys)) w.subtitlePageKeys = []
+      if (!w.subtitlePageKeys.includes(key)) { w.subtitlePageKeys.push(key); w.subtitlePagesRead = (Number(w.subtitlePagesRead) || 0) + 1 }
+      if (opts.sourceSig) w.lastSubtitleSig = String(opts.sourceSig)
+      if (pageDone) w.subtitleComplete = true
+    }
+    w.updatedAt = new Date().toISOString()
+  }
+
+  // Continue any model-visible text page from its opaque cursor. Never falls back to a fresh first page.
+  async function continueCursor(cur, bvid, sid) {
+    const budget = watchPrefs.subtitleCharsPerPage
+    const stale = (what) => ({ ok: false, bvid, code: 'cursor_stale', error: 'cursor_stale：' + what + '缓存已变化或不存在，请重新调用 bili_video / 重新获取下一页。' })
+    if (cur.field === 'subtitle') {
+      const cached = readTranscript(bvid)
+      const sub = cached?.subtitle
+      if (!sub || sub.status !== 'ok' || !Array.isArray(sub.lines)) return stale('字幕')
+      const all = sub.lines
+      const srcSig = subtitleSourceSig(all)
+      if (cur.sourceSig !== srcSig) return stale('字幕')
+      let range = null
+      let lines = all
+      if (Array.isArray(cur.range) && cur.range.length === 2) {
+        const a = Number(cur.range[0]); const b = Number(cur.range[1])
+        if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a) return { ok: false, bvid, code: 'cursor_invalid', error: 'cursor_invalid：范围无效' }
+        range = [a, b]
+        lines = all.filter((l) => Number(l.to) >= a && Number(l.from) <= b)
+      }
+      const startLine = Number(cur.line); const startOffset = Number(cur.offset)
+      if (!Number.isInteger(startLine) || !Number.isInteger(startOffset) || startLine < 0 || startOffset < 0 || startLine > lines.length) return { ok: false, bvid, code: 'cursor_invalid', error: 'cursor_invalid：分页位置无效' }
+      const page = pageLines(lines, budget, { line: startLine, offset: startOffset })
+      const totalChars = graphemeCountOfLines(lines)
+      const shownChars = graphemeCountOfLines(page.lines)
+      const nextCursor = page.next ? encodeCursor({ v: 1, bvid, field: 'subtitle', sourceSig: srcSig, range, line: page.next.line, offset: page.next.offset }) : null
+      const subOut = {
+        status: 'ok', lang: sub.lang || '', lineCount: lines.length, totalLines: lines.length, totalChars,
+        lines: page.lines, truncated: !page.done,
+        page: pageMeta({ shownChars, totalChars, done: page.done, shownLines: page.lines.length, totalLines: lines.length }),
+      }
+      if (nextCursor) subOut.nextCursor = nextCursor
+      const st = readStateFile(sid, bvid)
+      markSubtitlePage(st, range, page.done, { sourceSig: srcSig, startLine, startOffset })
+      if (!range) {
+        st.textNextCursor = nextCursor
+        if (page.done) st.textSig = srcSig
+      }
+      writeStateFile(sid, bvid, st)
+      return { ok: true, bvid, continued: { field: 'subtitle' }, subtitle: subOut }
+    }
+    if (cur.field === 'desc') {
+      const cached = readTranscript(bvid)
+      if (typeof cached?.description !== 'string') return stale('简介')
+      const full = cached.description
+      if (cur.sourceSig !== hashText(full)) return stale('简介')
+      const off = Number(cur.offset)
+      if (!Number.isInteger(off) || off < 0) return { ok: false, bvid, code: 'cursor_invalid', error: 'cursor_invalid：分页位置无效' }
+      const page = pageText(full, CUT.desc, off)
+      const nextCursor = page.nextOffset !== null ? encodeCursor({ v: 1, bvid, field: 'desc', sourceSig: hashText(full), offset: page.nextOffset }) : null
+      return {
+        ok: true, bvid,
+        continued: { field: 'desc', text: page.text, page: pageMeta({ shownChars: page.shownGraphemes, totalChars: page.total, done: page.done }), ...(nextCursor ? { nextCursor } : {}) },
+      }
+    }
+    if (cur.field === 'comment') {
+      const cached = readTranscript(bvid)
+      const items = Array.isArray(cached?.comments) ? cached.comments : null
+      const idx = Number(cur.index)
+      if (!items || !Number.isInteger(idx) || idx < 0 || idx >= items.length) return stale('热评')
+      const c = items[idx]
+      const full = sanitizeWellFormed(String(c?.content ?? c?.text ?? ''))
+      if (cur.sourceSig !== hashText(full)) return stale('热评')
+      const off = Number(cur.offset)
+      if (!Number.isInteger(off) || off < 0) return { ok: false, bvid, code: 'cursor_invalid', error: 'cursor_invalid：分页位置无效' }
+      const page = pageText(full, CUT.comment, off)
+      const nextCursor = page.nextOffset !== null ? encodeCursor({ v: 1, bvid, field: 'comment', index: idx, sourceSig: hashText(full), offset: page.nextOffset }) : null
+      return {
+        ok: true, bvid,
+        continued: {
+          field: 'comment', index: idx, user: sanitizeWellFormed(c?.user || ''), like: c?.like || 0, rcount: c?.reply_count ?? c?.rcount ?? 0,
+          text: page.text, page: pageMeta({ shownChars: page.shownGraphemes, totalChars: page.total, done: page.done }),
+          ...(nextCursor ? { nextCursor } : {}),
+        },
+      }
+    }
+    if (cur.field === 'transcript') {
+      let c = null
+      try { c = JSON.parse(readFileSync(join(TRANS, bvid + '.asr.json'), 'utf8')) } catch { }
+      if (!c || !Array.isArray(c.segments)) return stale('语音转写')
+      const all = normalizeAsrSegments(c.segments)
+      const srcSig = asrSourceSig(all)
+      if (cur.sourceSig !== srcSig) return stale('语音转写')
+      let range = null
+      let scoped = all
+      if (Array.isArray(cur.range) && cur.range.length === 2) {
+        const a = Number(cur.range[0]); const b = Number(cur.range[1])
+        if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a) return { ok: false, bvid, code: 'cursor_invalid', error: 'cursor_invalid：范围无效' }
+        range = [a, b]
+        scoped = all.filter((s) => Number(s.to) >= a && Number(s.from) <= b)
+      }
+      const startLine = Number(cur.line); const startOffset = Number(cur.offset)
+      if (!Number.isInteger(startLine) || !Number.isInteger(startOffset) || startLine < 0 || startOffset < 0 || startLine > scoped.length) return { ok: false, bvid, code: 'cursor_invalid', error: 'cursor_invalid：分页位置无效' }
+      const page = pageLines(scoped, budget, { line: startLine, offset: startOffset })
+      const totalChars = graphemeCountOfLines(scoped)
+      const shownChars = graphemeCountOfLines(page.lines)
+      const nextCursor = page.next ? encodeCursor({ v: 1, bvid, field: 'transcript', sourceSig: srcSig, ...(range ? { range } : {}), line: page.next.line, offset: page.next.offset }) : null
+      const audio = {
+        status: 'ok', engine: c.engine || 'sensevoice-small', source: 'local-asr', seconds: c.seconds, cached: true,
+        ...(range ? { range } : {}),
+        segments: page.lines, text: page.lines.map((s) => s.text).join('\n'), truncated: !page.done,
+        page: pageMeta({ shownChars, totalChars, done: page.done, shownSegments: page.lines.length, totalSegments: scoped.length }),
+        note: '本机 SenseVoiceSmall 识别（DSH speechToText）；按静音切成约 7–12 秒的段，时间戳为段级；歌词/歌声可能错词。',
+      }
+      if (nextCursor) audio.nextCursor = nextCursor
+      const st = readStateFile(sid, bvid)
+      st.usage = st.usage && typeof st.usage === 'object' ? st.usage : {}
+      st.usage.audioPages = (Number(st.usage.audioPages) || 0) + 1
+      st.usage.audioSegments = (Number(st.usage.audioSegments) || 0) + page.lines.length
+      if (range) st.usage.audioRanges = (Number(st.usage.audioRanges) || 0) + 1
+      writeStateFile(sid, bvid, st)
+      return { ok: true, bvid, continued: { field: 'transcript' }, audio }
+    }
+    return { ok: false, bvid, code: 'cursor_invalid', error: 'cursor_invalid：未知的分页字段' }
+  }
 
   // ---- tool 1: bili_video ----
   tool({
     name: 'bili_video',
-    description: '看一个 B 站视频的基本信息：标题/UP/时长/分区/简介/标签/统计、AI 字幕（带时间戳）、Top 热门评论，并给出 audio-first 判定（该听还是该看）和本会话的归档目录。只读。看完后请调用 bili_brief(bvid, markdown) 写简报。',
+    description: '看一个 B 站视频：标题/UP/时长/简介/热评/封面，能读到字幕就给可读字幕（长文字自动分页，带 nextCursor 就用 bili_look(bvid, cursor=nextCursor) 继续读）；没有字幕时，短/中视频会自动在后台尝试本机语音转写；长视频默认不自动转写整段，确需听写时再用 bili_look 的 audio。想看画面或听转写用 bili_look。看完后用 bili_brief 写一份给人看的简报：可先调用 bili_brief(bvid) 看可用预设，也可自由写。',
     guidance: BRIEF_GUIDANCE,
     parameters: {
       bvid: { type: 'string', description: 'BV 号（或视频链接）' },
@@ -499,7 +850,7 @@ export function apply(ctx) {
       if (!bvid) return { ok: false, error: '需要 BV 号（形如 BV1xxxxxxxxx）或含 BV 号的链接' }
       const sid = String(exec?.agent?.id || '')
       const r = await runPy('overview', { bvid, comments: 12 })
-      if (!r.ok) return { ok: false, error: r.error || '取数失败' }
+      if (!r.ok) return { ok: false, error: safeSlice(r.error || '取数失败', 300) }
       let data
       try { data = JSON.parse(r.text) } catch { return { ok: false, error: 'overview 返回无法解析' } }
       const basic = data.basic || {}
@@ -507,75 +858,94 @@ export function apply(ctx) {
       const visual = data.visual || {}
       const visualOk = Number(visual.sampled) > 0 && visual.error === undefined
       const audioFirst = decideAudioFirst(basic, visual)
+      const cmRaw = data.comments || { items: [] }
+      const rawDesc = sanitizeWellFormed(basic.description || '')
+      const rawComments = Array.isArray(cmRaw.items) ? cmRaw.items.slice(0, 12) : []
+      const rawSub = data.subtitle || { status: 'none', lines: [] }
+      const rawSubLines = rawSub.status === 'ok' && Array.isArray(rawSub.lines) ? rawSub.lines : []
+      const subTotalChars = graphemeCountOfLines(rawSubLines)
+      const rawSubSig = rawSub.status === 'ok' ? subtitleSourceSig(rawSubLines) : ''
       const arch = ensureArchive(basic, audioFirst, visualOk, sid)
-      writeTranscript(bvid, { subtitle: data.subtitle || null, visual, duration: basic.duration || 0 })
+      writeTranscript(bvid, { subtitle: data.subtitle || null, visual, duration: basic.duration || 0, description: rawDesc, comments: rawComments })
 
-      // cover: saved as the sidebar thumbnail AND handed to the model as an image when possible
       let coverImage = null
       let coverNote = ''
       try {
         const cv = await runPy('cover', { bvid })
         if (cv.ok && cv.images && cv.images[0]) {
           saveThumb(bvid, cv.images[0], sid)
-          const attachments = ctx.get('attachments'); const llm = ctx.get('llm')
-          let canImage = false
-          if (attachments?.saveImages && llm?.resolveModelInfo) {
-            try {
-              const routed = exec?.agent?.session?.requestHeader?.()?.config
-              const provider = routed?.provider ?? exec?.agent?.options?.provider
-              const model = routed?.model ?? exec?.agent?.options?.model
-              const info = await llm.resolveModelInfo(provider, model, exec?.signal)
-              canImage = Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
-            } catch { canImage = false }
-          }
-          if (canImage) {
-            try { const refs = await attachments.saveImages([{ data: Buffer.from(cv.images[0].data, 'base64'), mediaType: cv.images[0].mimeType || 'image/jpeg' }]); coverImage = refs[0]; coverNote = '封面图见附件' } catch (e) { coverNote = '封面存图失败：' + (e?.message || e) }
-          } else coverNote = '封面已存为侧边栏缩略图，但当前模型不支持图片输入或附件服务不可用，未随本次返回'
+          const ai = await saveImagesForModel([{ data: cv.images[0].data, mediaType: cv.images[0].mimeType || 'image/jpeg' }], exec)
+          if (ai.ok) { coverImage = ai.refs[0]; coverNote = '封面图见附件' }
+          else coverNote = '封面已存为侧边栏缩略图，但当前模型不支持图片输入或附件服务不可用，未随本次返回'
         } else coverNote = '封面未取到'
       } catch (e) { coverNote = '封面未取到' }
 
-      const sub = data.subtitle || { status: 'none', lines: [] }
       let subOut
-      if (sub.status === 'ok') {
-        let total = 0; const lines = []; let truncated = false
-        for (const ln of sub.lines || []) {
-          total += ln.text.length
-          if (total > CUT.subtitle) { truncated = true; break }
-          lines.push({ from: ln.from, to: ln.to, text: ln.text })
+      if (rawSub.status === 'ok' && rawSubLines.length) {
+        const page = pageLines(rawSubLines, watchPrefs.subtitleCharsPerPage, { line: 0, offset: 0 })
+        const nextCursor = page.next ? encodeCursor({ v: 1, bvid, field: 'subtitle', sourceSig: rawSubSig, range: null, line: page.next.line, offset: page.next.offset }) : null
+        subOut = {
+          status: 'ok', lang: rawSub.lang || '', source: 'bilibili', lineCount: rawSubLines.length, totalLines: rawSubLines.length, totalChars: subTotalChars,
+          lines: page.lines, truncated: !page.done,
+          page: pageMeta({ shownChars: page.shownGraphemes, totalChars: subTotalChars, done: page.done, shownLines: page.lines.length, totalLines: rawSubLines.length }),
+          sourceNote: '来源：B站接口字幕，可能是自动转写；方言（如粤语）/唱歌/多人声可能不准。可用 bili_look 的 audio 对照本机语音转写，或用高清画面核对烧录字幕。',
+          ...(nextCursor ? { nextCursor } : {}),
         }
-        subOut = { status: 'ok', lang: sub.lang || '', lineCount: (sub.lines || []).length, lines, truncated }
-      } else if (sub.status === 'login_required') subOut = { status: 'login_required', lines: [], note: '需要登录：请在侧边栏「轻量看B站 → 设置」里扫码登录' }
-      else if (sub.status === 'error') subOut = { status: 'error', error: sub.error || 'subtitle failed' }
-      else subOut = { status: 'none', lines: [], note: '该视频没有 AI 字幕' }
+      } else if (rawSub.status === 'login_required') subOut = { status: 'login_required', lines: [], note: '需要登录：请在侧边栏「轻量看B站 → 设置」里扫码登录' }
+      else if (rawSub.status === 'error') subOut = { status: 'error', error: sanitizeWellFormed(rawSub.error || 'subtitle failed') }
+      else subOut = { status: 'none', lines: [], note: '该视频没有现成字幕轨' }
 
-      const cm = data.comments || { items: [] }
-      const items = (cm.items || []).slice(0, 12).map((c) => ({ user: c.user || '', text: String(c.content ?? c.text ?? '').slice(0, CUT.comment), like: c.like || 0, rcount: c.reply_count ?? c.rcount ?? 0 }))
+      const items = rawComments.map((c, i) => {
+        const full = sanitizeWellFormed(String(c.content ?? c.text ?? ''))
+        const pg = pageText(full, CUT.comment, 0)
+        const item = { user: sanitizeWellFormed(c.user || ''), text: pg.text, like: c.like || 0, rcount: c.reply_count ?? c.rcount ?? 0 }
+        if (!pg.done) {
+          item.page = pageMeta({ shownChars: pg.shownGraphemes, totalChars: pg.total, done: false })
+          item.nextCursor = encodeCursor({ v: 1, bvid, field: 'comment', index: i, sourceSig: hashText(full), offset: pg.nextOffset })
+        }
+        return item
+      })
+      const descPage = pageText(rawDesc, CUT.desc, 0)
+      const descNextCursor = descPage.nextOffset !== null
+        ? encodeCursor({ v: 1, bvid, field: 'desc', sourceSig: hashText(rawDesc), offset: descPage.nextOffset })
+        : null
 
-      // remember that this session has already been given the subtitle, so the next bili_look won't repeat it
       try {
-        if (subOut.status === 'ok' && Array.isArray(sub.lines) && sub.lines.length) {
-          const all = sub.lines
-          const sig = 'v1:' + all.length + ':' + all[0].text + '|' + all[all.length - 1].text
-          const sf = join(STATE, sid + '_' + bvid + '.json')
-          let sstate = {}; try { sstate = JSON.parse(readFileSync(sf, 'utf8')) } catch { }
-          sstate.textSig = sig
-          writeFileSync(sf, JSON.stringify(sstate), 'utf8')
-        }
+        const st0 = readStateFile(sid, bvid)
+        st0.textSig = subOut.status === 'ok' ? rawSubSig : null
+        st0.textNextCursor = subOut.nextCursor || null
+        writeStateFile(sid, bvid, st0)
       } catch { }
 
+      let audio = null
+      if (rawSub.status === 'none') {
+        if (shouldAutoTranscribe(Number(basic.duration || 0), watchPrefs)) {
+          try { audio = asrCompactStatus(bvid) } catch (e) { audio = { status: 'error', error: safeSlice(String(e?.message || e), 200) } }
+        } else {
+          const c = readAsrCache(bvid)
+          audio = c
+            ? { status: 'ok', engine: 'sensevoice-small', source: 'local-asr', ready: true, totalSegments: (c.segments || []).length, totalChars: graphemeLength(c.text || ''), cached: true, note: '已有本机语音转写缓存；可调用 bili_look 的 audio 读取（自动分页）。' }
+            : { status: 'not_started', engine: 'sensevoice-small', note: '这条较长（超过 ' + watchPrefs.mediumMaxMin + ' 分钟）且没有现成字幕；默认不会自动转写整段。可以先看画面，确需语音转写时再调用 bili_look 的 audio（后台分段进行，不阻塞当前回合）。' }
+        }
+      }
+      const hint = audio && audio.status === 'not_started'
+        ? '这条较长且没有现成字幕，不会自动转写整段；可以先看画面，确需语音转写时再用 bili_look 的 audio。看完后可用 bili_brief 写一份给人看的简报（可选预设或自由写）。'
+        : audio && audio.status === 'preparing'
+        ? '没有现成字幕；已在后台尝试本机语音转写（可先看画面，稍后用 bili_look 的 audio 读已转部分/进度）。看完后可用 bili_brief 写一份给人看的简报（可选预设或自由写）。'
+        : '想看画面或听转写用 bili_look（文字长时按返回的 nextCursor 继续读）。看完后用 bili_brief 写一份给人看的简报：可先调用 bili_brief(bvid) 看可选预设，也可自由写。'
       return {
-        ok: true, bvid, title: basic.title || '', up: basic.author || '', duration: basic.duration || 0,
+        ok: true, bvid, title: sanitizeWellFormed(basic.title || ''), up: sanitizeWellFormed(basic.author || ''), duration: basic.duration || 0,
         tname: basic.tname || '', tparent: basic.tparent || '', tid: basic.tid ?? null, stats: basic.stat || {}, tags: basic.tags || [],
-        desc: String(basic.description || '').slice(0, CUT.desc),
-        audioFirst,
-        visual: { sampled: visual.sampled ?? 0, changes: visual.changes ?? 0, changeTimes: (visual.change_times || []).slice(0, 60), stepSec: visual.step_sec ?? 0 },
+        desc: descPage.text,
+        ...(descNextCursor ? { descPage: { ...pageMeta({ shownChars: descPage.shownGraphemes, totalChars: descPage.total, done: false }), nextCursor: descNextCursor } } : {}),
         subtitle: subOut,
         topComments: items,
-        commentsError: cm.error ? friendlyAuthError(cm.error) : null,
+        commentsError: cmRaw.error ? friendlyAuthError(cmRaw.error) : null,
+        ...(audio ? { audio } : {}),
         ...(coverImage ? { image: coverImage } : {}),
         cover: { attached: !!coverImage, note: coverNote },
         archive: { dir: arch.dir, hasBrief: arch.hasBrief, briefFile: join(arch.dir, 'brief.md'), sessionId: sid },
-        hint: (audioFirst.value ? 'audio-first：默认走音频+字幕，另附设置范围内的抽样画面（张数由设置页「最少/最多取帧数」决定，默认最少 4、最多 8 张）；想看更多画面请调用 bili_look 的 want:["frames"]。' : '想看画面用 bili_look。') + (arch.hasBrief ? '这条已有简报，可用 bili_brief 更新。' : '看完后请调用 bili_brief(bvid, markdown) 把简报写进归档。'),
+        hint,
       }
     },
   })
@@ -583,140 +953,198 @@ export function apply(ctx) {
   // ---- tool 2: bili_look ----
   tool({
     name: 'bili_look',
-    description: '看/听一个 B 站视频。want 可任意组合：["frames"] 只看画面（只返回与上次交付相比有变化、且不是黑场的帧）、["subtitle"] 只要字幕（与上次交付相同则不重复输出）、["audio"] 请求本机音频转写（借 DSH 语音识别 SenseVoiceSmall，说话/口播较准，唱歌可能错词；模型未就绪时返回 preparing，未启用时返回 unavailable）；不传则按 audio-first 自动决定（听音优先→audio+subtitle+抽样画面；否则 frames+subtitle）。自动取帧张数由用户在侧边栏设置页配置的最少/最多张数决定（默认最少 4、最多 8，可调 1–24）。',
+    description: '接着看/听一个 B 站视频。默认给画面：短视频给少量互不相同的关键帧，中/长视频给一张带时间码的联络表。长片/手书如果值得细看，可以分几段用 from/to 看更密的联络表（例如 15–20 分钟一段），再多轮用 at 取高清帧（每轮最多按设置上限，默认 12 个）；不要只凭一张全片表和几张图就当作看完整部画面。可指定：want:["frames"] 看高清关键帧、["contact"] 看联络表、["subtitle"] 读字幕、["audio"] 听/读本机语音转写（无字幕的短/中片会自动后台转写；长片默认不自动，确需时显式请求；若返回 preparing/部分结果，先做别的，不要反复轮询等它跑完）；at:[秒数...] 看指定时刻；cursor 继续读上一页文字；from/to 只看某一段。有 nextCursor 就继续传回直到 done。',
     guidance: BRIEF_GUIDANCE,
     parameters: {
       bvid: { type: 'string', description: 'BV 号（或视频链接）' },
-      want: { type: 'array', items: { type: 'string', enum: ['frames', 'audio', 'subtitle'] }, description: '要哪些内容：frames / audio / subtitle，可任意组合' },
-      at: { type: 'array', items: { type: 'number' }, description: '指定秒数列表取帧（单次请求最多 6 个；显式指定时不受最少/最多设置限制，也不做变化与历史去重）' },
-      num: { type: 'number', description: '自动取帧的目标张数（1–24，受设置页「最少取帧数/最多取帧数」约束，结果不少于最少、不多于最多）；不传默认取设置页的最多张数（默认 8）' },
+      want: { type: 'array', items: { type: 'string', enum: ['frames', 'contact', 'audio', 'subtitle'] }, description: '可选：想要的内容；不传默认给当前视频合适的画面' },
+      at: { type: 'array', items: { type: 'number' }, description: '想看清的时刻（秒），单次最多按设置里的“单次高清关键帧上限”（默认 12，上限 12；可在设置里调低）' },
+      num: { type: 'number', description: '自动取帧的目标张数（受设置页取帧数量范围约束）；一般不传' },
+      cursor: { type: 'string', description: '继续读上一页文字：传回上一页的 nextCursor' },
+      from: { type: 'number', description: '可选：只看这段的起点（秒）' },
+      to: { type: 'number', description: '可选：只看这段的终点（秒，须大于 from）' },
     },
     output: imageOutput,
     async execute(args, exec) {
       const bvid = normBvid(args?.bvid)
       if (!bvid) return { ok: false, error: '需要 BV 号或含 BV 号的链接' }
       const sessionId = String(exec?.agent?.id || 'default')
-      const explicitAt = Array.isArray(args?.at) && args.at.length > 0
-      const at = explicitAt ? args.at.map(Number).filter(Number.isFinite).slice(0, 6) : undefined
-
+      if (args?.cursor !== undefined && args?.cursor !== null) {
+        if (typeof args.cursor !== 'string' || !args.cursor.trim()) return { ok: false, code: 'cursor_invalid', error: 'cursor 必须是非空字符串' }
+        const dec = decodeCursor(args.cursor.trim())
+        if (!dec.ok) return { ok: false, code: 'cursor_invalid', error: '无法解析这个 cursor，请重新从上一页结果获取 nextCursor' }
+        if (dec.value.bvid !== bvid) return { ok: false, code: 'cursor_invalid', error: '这个 cursor 不属于当前视频' }
+        return await continueCursor(dec.value, bvid, sessionId)
+      }
+      const rawAt = args?.at
+      let explicitAt = false; let at
+      if (rawAt !== undefined && rawAt !== null) {
+        if (!Array.isArray(rawAt)) return { ok: false, code: 'invalid_at', error: 'at 必须是秒数数组' }
+        if (rawAt.length > watchPrefs.detailFramesPerBatch) return { ok: false, code: 'invalid_at', error: '一次最多看 ' + watchPrefs.detailFramesPerBatch + ' 个指定时刻；想看的时刻多就分两次，或先用默认的联络表挑重点。' }
+        if (rawAt.length > 0) {
+          if (!rawAt.every((x) => typeof x === 'number' && Number.isFinite(x) && x >= 0)) return { ok: false, code: 'invalid_at', error: 'at 的每一项都必须是大于等于 0 的秒数' }
+          explicitAt = true; at = rawAt.slice()
+        }
+      }
       let meta = null
       try { const f = findArchiveDir(sessionId, bvid); if (f) meta = readMeta(f.dir) } catch { }
       let cached = readTranscript(bvid)
       let audioFirst = meta?.audioFirst?.value
+      if (!cached || !(Number(cached.duration) > 0)) {
+        const r0 = await runPy('overview', { bvid, comments: 1 })
+        if (!r0.ok) return { ok: false, error: safeSlice(r0.error || '取数失败', 300) }
+        let d0; try { d0 = JSON.parse(r0.text) } catch { return { ok: false, error: '返回无法解析' } }
+        writeTranscript(bvid, {
+          subtitle: d0.subtitle || null, visual: d0.visual || {}, duration: d0.basic?.duration || 0,
+          description: sanitizeWellFormed(d0.basic?.description || ''),
+          comments: Array.isArray(d0.comments?.items) ? d0.comments.items.slice(0, 12) : [],
+        })
+        cached = readTranscript(bvid)
+        if (audioFirst === undefined) audioFirst = decideAudioFirst(d0.basic || {}, d0.visual || {}).value
+      }
       if (audioFirst === undefined) {
         if (!Array.isArray(args?.want) || args.want.length === 0) {
           const r = await runPy('overview', { bvid, comments: 1 })
-          if (!r.ok) return { ok: false, error: r.error || '取数失败' }
+          if (!r.ok) return { ok: false, error: safeSlice(r.error || '取数失败', 300) }
           let data; try { data = JSON.parse(r.text) } catch { return { ok: false, error: '返回无法解析' } }
           audioFirst = decideAudioFirst(data.basic || {}, data.visual || {}).value
-          writeTranscript(bvid, { subtitle: data.subtitle || null, visual: data.visual || {}, duration: data.basic?.duration || 0 })
+          writeTranscript(bvid, { subtitle: data.subtitle || null, visual: data.visual || {}, duration: data.basic?.duration || 0, description: sanitizeWellFormed(data.basic?.description || ''), comments: Array.isArray(data.comments?.items) ? data.comments.items.slice(0, 12) : [] })
           cached = readTranscript(bvid)
         } else audioFirst = false
       }
+
+      const hasRange = args?.from !== undefined || args?.to !== undefined
+      let rangeFrom = null; let rangeTo = null
+      if (hasRange) {
+        rangeFrom = Number(args?.from); rangeTo = Number(args?.to)
+        const durHint = Number(cached?.duration || meta?.duration || 0)
+        if (!Number.isFinite(rangeFrom) || !Number.isFinite(rangeTo) || rangeFrom < 0 || rangeTo <= rangeFrom) return { ok: false, error: 'from/to 必须是有效秒数，且 0 ≤ from < to' }
+        if (durHint > 0 && rangeTo > durHint + 1) return { ok: false, error: 'to 不能超过视频时长（' + durHint + ' 秒）' }
+        rangeFrom = Math.round(rangeFrom * 100) / 100; rangeTo = Math.round(rangeTo * 100) / 100
+        if (rangeTo <= rangeFrom) return { ok: false, error: 'from/to 四舍五入后窗口为空，请至少相隔 0.01 秒' }
+      }
+      const currentRange = hasRange ? [rangeFrom, rangeTo] : null
+      const durationSec = Number(cached?.duration || meta?.duration || 0)
+      const tier = classifyVideoTier(durationSec, watchPrefs)
       const wantExplicit = Array.isArray(args?.want) && args.want.length > 0
-      let want = wantExplicit ? args.want.filter((w) => ['frames', 'audio', 'subtitle'].includes(w)) : null
-      if (!want || !want.length) want = audioFirst ? ['audio', 'subtitle', 'frames'] : ['frames', 'subtitle']
-      // Auto frame count comes from the user's settings range; an explicit `num` only moves the
-      // target inside [minFrames, maxFrames]. Explicit `at` bypasses the range (up to 6 per call).
+      let want = wantExplicit ? args.want.filter((w) => ['frames', 'contact', 'audio', 'subtitle'].includes(w)) : []
+      if (!want.length) want = explicitAt ? ['frames'] : (tier === 'short' ? ['frames'] : ['contact'])
       const requestedNum = (args?.num !== undefined && args?.num !== null && Number.isFinite(Number(args.num))) ? Math.round(Number(args.num)) : framePrefs.maxFrames
       const targetCount = explicitAt ? at.length : Math.max(framePrefs.minFrames, Math.min(framePrefs.maxFrames, requestedNum))
+      const out = { ok: true, bvid }
+      let st = readStateFile(sessionId, bvid)
+      let stateDirty = false
 
-      const out = { ok: true, bvid, want, audioFirst: !!audioFirst, sessionId }
-      try { const fa = findArchiveDir(sessionId, bvid); const hb = !!(fa && existsSync(join(fa.dir, 'brief.md'))); out.brief = { hasBrief: hb, hint: hb ? '这条已有简报，可用 bili_brief 更新' : '看完后请调用 bili_brief(bvid, markdown) 写简报' } } catch { }
-      const stateFile = join(STATE, sessionId + '_' + bvid + '.json')
-      let st = {}; try { st = JSON.parse(readFileSync(stateFile, 'utf8')) } catch { }
-      const saveState = () => { try { writeFileSync(stateFile, JSON.stringify(st), 'utf8') } catch { } }
-      let textError = ''
-
-      // ---- subtitle / audio (text side) ----
       if (want.includes('subtitle') || want.includes('audio')) {
         if (!cached) {
           const r = await runPy('overview', { bvid, comments: 1 })
-          if (r.ok) { try { const d = JSON.parse(r.text); writeTranscript(bvid, { subtitle: d.subtitle || null, visual: d.visual || {}, duration: d.basic?.duration || 0 }); cached = readTranscript(bvid) } catch { } }
-          else textError = r.error || 'overview failed'
+          if (r.ok) { try { const d = JSON.parse(r.text); writeTranscript(bvid, { subtitle: d.subtitle || null, visual: d.visual || {}, duration: d.basic?.duration || 0, description: sanitizeWellFormed(d.basic?.description || ''), comments: Array.isArray(d.comments?.items) ? d.comments.items.slice(0, 12) : [] }); cached = readTranscript(bvid) } catch { } }
         }
         const sub = cached?.subtitle
         const lines = sub && sub.status === 'ok' ? (sub.lines || []) : []
         if (want.includes('subtitle')) {
           if (sub && sub.status === 'ok' && lines.length) {
-            const sig = 'v1:' + lines.length + ':' + lines[0].text + '|' + lines[lines.length - 1].text
-            if (st.textSig === sig) out.subtitle = { status: 'ok', unchanged: true, lineCount: lines.length, note: '字幕与上次交付相同，不重复输出' }
-            else {
-              let total = 0; const kept = []; let truncated = false
-              for (const ln of lines) { total += ln.text.length; if (total > CUT.subtitle) { truncated = true; break } kept.push(ln) }
-              out.subtitle = { status: 'ok', lang: sub.lang || '', lineCount: lines.length, lines: kept, truncated }
-              st.textSig = sig
-            }
+            const scoped = hasRange ? lines.filter((l) => Number(l.to) >= rangeFrom && Number(l.from) <= rangeTo) : lines
+            const sig = subtitleSourceSig(lines)
+            if (!hasRange && st.textSig === sig) {
+              out.subtitle = { status: 'ok', unchanged: true, lineCount: lines.length, totalLines: lines.length, source: 'bilibili', note: '字幕与上次交付相同，不重复输出', ...(st.textNextCursor ? { nextCursor: st.textNextCursor } : {}) }
+            } else if (scoped.length) {
+              const totalChars = graphemeCountOfLines(scoped)
+              const page = pageLines(scoped, watchPrefs.subtitleCharsPerPage, { line: 0, offset: 0 })
+              const nextCursor = page.next ? encodeCursor({ v: 1, bvid, field: 'subtitle', sourceSig: sig, range: currentRange, line: page.next.line, offset: page.next.offset }) : null
+              out.subtitle = {
+                status: 'ok', lang: sub.lang || '', source: 'bilibili', lineCount: scoped.length, totalLines: scoped.length, totalChars, lines: page.lines, truncated: !page.done,
+                page: pageMeta({ shownChars: graphemeCountOfLines(page.lines), totalChars, done: page.done, shownLines: page.lines.length, totalLines: scoped.length }),
+                sourceNote: '来源：B站接口字幕，可能是自动转写；方言/唱歌可能不准，可用 audio 对照本机转写或高清画面核对。',
+                ...(currentRange ? { range: currentRange } : {}),
+                ...(nextCursor ? { nextCursor } : {}),
+              }
+              if (!hasRange) { st.textSig = sig; st.textNextCursor = nextCursor; stateDirty = true }
+            } else out.subtitle = { status: 'ok', lines: [], page: pageMeta({ shownChars: 0, totalChars: 0, done: true, shownLines: 0, totalLines: 0 }), note: '这个时间段里没有字幕行' }
           } else if (sub && sub.status === 'login_required') out.subtitle = { status: 'login_required', note: '需要登录：请在侧边栏「轻量看B站 → 设置」里扫码登录' }
-          else if (sub && sub.status === 'error') out.subtitle = { status: 'error', error: sub.error || 'subtitle failed' }
-          else out.subtitle = { status: textError ? 'error' : 'none', note: textError || '该视频没有 AI 字幕', ...(textError ? { error: textError } : {}) }
+          else if (sub && sub.status === 'error') out.subtitle = { status: 'error', error: sanitizeWellFormed(sub.error || 'subtitle failed') }
+          else out.subtitle = { status: 'none', note: '该视频没有现成字幕轨；可以听 audio 的本机转写' }
         }
         if (want.includes('audio')) {
-          try { out.audio = await runAsr(bvid, exec) } catch (e) { out.audio = { status: 'error', error: '语音识别异常：' + String(e?.message || e).slice(0, 260) } }
+          try { out.audio = getAudioPage(bvid, currentRange) } catch (e) { out.audio = { status: 'error', error: safeSlice(String(e?.message || e), 260) } }
+          if (out.audio && out.audio.status === 'ok') {
+            st.usage = st.usage && typeof st.usage === 'object' ? st.usage : {}
+            st.usage.audioPages = (Number(st.usage.audioPages) || 0) + 1
+            st.usage.audioSegments = (Number(st.usage.audioSegments) || 0) + (Array.isArray(out.audio.segments) ? out.audio.segments.length : 0)
+            if (currentRange) st.usage.audioRanges = (Array.isArray(st.usage.audioRanges) ? st.usage.audioRanges : 0) + 1
+            stateDirty = true
+          }
         }
       }
 
-      // ---- frames ----
+      if (want.includes('contact')) {
+        const maxTiles = tier === 'long' ? watchPrefs.probeTiles : watchPrefs.windowTiles
+        const cargs = { bvid, maxTiles }
+        if (hasRange) { cargs.from = rangeFrom; cargs.to = rangeTo }
+        const cr = await runPy('contact_sheet', cargs, 240000)
+        if (!cr.ok) out.contact = { status: 'error', error: safeSlice(cr.error || 'contact_sheet failed', 260) }
+        else if (cr.status !== 'ok' || !Array.isArray(cr.images) || !cr.images[0]) {
+          out.contact = { status: 'unavailable', reason: safeSlice(cr.reason || '联络表不可用', 260), coverage: { durationSec: cr.durationSec ?? 0, coveredSec: cr.coveredSec ?? 0, pages: cr.pages ?? 0, partial: !!cr.coveragePartial } }
+        } else {
+          const ai = await saveImagesForModel([{ data: cr.images[0].data, mediaType: cr.images[0].mimeType || 'image/jpeg' }], exec)
+          if (ai.ok) out.images = [...(Array.isArray(out.images) ? out.images : []), ...ai.refs]
+          let contactNote = cr.note || ''
+          if (tier === 'long' && !hasRange) {
+            contactNote += ' 这是长片全片联络表（约每 5 分钟一格）；如果剧情/画面值得细看，可以分几段用 from/to 看更密的联络表（例如 15–20 分钟一段），再从每段挑关键时刻用 at 取高清帧（每轮最多 ' + watchPrefs.detailFramesPerBatch + ' 个，可以分多轮）。不要只凭一张全片表和几张图就当作看完整部画面。'
+          }
+          out.contact = {
+            status: 'ok', imageAttached: !!ai.ok, ...(ai.ok ? {} : { imageSkipReason: ai.reason }),
+            cells: cr.cells || [], range: cr.range || [0, cr.coveredSec || 0], coverage: { durationSec: cr.durationSec ?? 0, coveredSec: cr.coveredSec ?? 0, pages: cr.pages ?? 0, partial: !!cr.coveragePartial },
+            repeatSignal: cr.repeatSignal || null, note: contactNote,
+          }
+          st.usage = st.usage && typeof st.usage === 'object' ? st.usage : {}
+          st.usage.contactSheets = (Number(st.usage.contactSheets) || 0) + 1
+          stateDirty = true
+        }
+      }
+
       if (want.includes('frames')) {
         let targets = explicitAt ? at : null
         if (!targets) {
           let cachedNow = cached || readTranscript(bvid)
           let ct = cachedNow?.visual?.change_times || cachedNow?.visual?.changeTimes || []
-          let duration = Number(meta?.duration || cachedNow?.duration || 0)
+          let duration = Number(cachedNow?.duration || meta?.duration || 0)
           if ((!Array.isArray(ct) || !ct.length) && !duration) {
-            // legacy/partial cache (no visual change points and no duration): refresh overview once
             const rr = await runPy('overview', { bvid, comments: 1 })
             if (rr.ok) {
-              try {
-                const d = JSON.parse(rr.text || '{}')
-                writeTranscript(bvid, { subtitle: d.subtitle || cachedNow?.subtitle || null, visual: d.visual || {}, duration: d.basic?.duration || 0 })
-                cached = readTranscript(bvid); cachedNow = cached
-                ct = cachedNow?.visual?.change_times || cachedNow?.visual?.changeTimes || []
-                duration = Number(meta?.duration || cachedNow?.duration || 0)
-              } catch { }
+              try { const d = JSON.parse(rr.text); writeTranscript(bvid, { subtitle: d.subtitle || cachedNow?.subtitle || null, visual: d.visual || {}, duration: d.basic?.duration || 0, description: sanitizeWellFormed(d.basic?.description || cachedNow?.description || ''), comments: Array.isArray(d.comments?.items) ? d.comments.items.slice(0, 12) : (cachedNow?.comments || []) }); cached = readTranscript(bvid); cachedNow = cached; ct = cachedNow?.visual?.change_times || []; duration = Number(cachedNow?.duration || meta?.duration || 0) } catch { }
             }
           }
-          // targetCount + 2 extra candidates: some may be skipped (near-black / dHash duplicates)
           targets = pickAutoFrameTimes(ct, duration, targetCount, 2)
         }
-        let imgs = []; let fmeta = []
+        const imgs = []; const fmeta = []
         try {
-          if (targets && targets.length) {
-            // bili_frames accepts at most 6 timestamps per call → fetch in batches, cap at 24 timestamps
-            for (let bi = 0; bi < targets.length; bi += 6) {
-              const batch = targets.slice(bi, bi + 6)
+          const batchTargets = targets && targets.length ? targets : (explicitAt ? [] : [])
+          if (batchTargets.length) {
+            for (let bi = 0; bi < batchTargets.length; bi += 6) {
+              const batch = batchTargets.slice(bi, bi + 6)
               const r = await runPy('frames', { bvid, at: batch })
               if (!r.ok) { if (!imgs.length) throw new Error(r.error || 'frames failed'); break }
               let fm = {}; try { fm = JSON.parse(r.text || '{}') } catch { }
               if (fm && fm.ok === false) { if (!imgs.length) throw new Error(fm.error || 'frames failed'); break }
-              imgs = imgs.concat(Array.isArray(r.images) ? r.images : [])
-              fmeta = fmeta.concat(Array.isArray(fm.frames) ? fm.frames : [])
-              // enough candidates gathered (only useful when a batch had duplicates/black frames)
-              if (targets.length <= 6) break
+              imgs.push(...(Array.isArray(r.images) ? r.images : [])); fmeta.push(...(Array.isArray(fm.frames) ? fm.frames : []))
             }
-          } else {
-            // no change points and unknown duration: fall back to Python's uniform sampler (up to 6/call)
+          } else if (!explicitAt) {
             const r = await runPy('frames', { bvid, num: Math.min(targetCount, 6) })
             if (!r.ok) throw new Error(r.error || 'frames failed')
             let fm = {}; try { fm = JSON.parse(r.text || '{}') } catch { }
             if (fm && fm.ok === false) throw new Error(fm.error || 'frames failed')
-            imgs = Array.isArray(r.images) ? r.images : []
-            fmeta = Array.isArray(fm.frames) ? fm.frames : []
+            imgs.push(...(Array.isArray(r.images) ? r.images : [])); fmeta.push(...(Array.isArray(fm.frames) ? fm.frames : []))
           }
-        } catch (e) {
-          out.frames = { status: 'error', error: String(e?.message || e) }; saveState(); return out
-        }
-        if (!imgs.length) { out.frames = { status: 'error', error: 'bili_frames 没有返回任何画面' }; saveState(); return out }
+        } catch (e) { out.frames = { status: 'error', error: safeSlice(String(e?.message || e), 260) }; if (stateDirty) writeStateFile(sessionId, bvid, st); return out }
+        if (!imgs.length) { out.frames = { status: 'error', error: '没有取到画面' }; if (stateDirty) writeStateFile(sessionId, bvid, st); return out }
         const baseline = Array.isArray(st.lastBatchHashes) ? st.lastBatchHashes : []
         const newFrames = []; const newImgs = []; const newHashes = []
-        const reserve = [] // only used to top up the first batch to minFrames when too few distinct frames exist
         let skippedDark = 0
         const subLines = (cached?.subtitle?.lines) || []
-        const lineAt = (t) => { for (const l of subLines) if (t >= l.from && t <= l.to) return l.text; return '' }
+        const lineAt = (t) => { for (const l of subLines) if (t >= l.from && t <= l.to) return sanitizeWellFormed(l.text); return '' }
         const pushFrame = (idx) => {
-          const im = imgs[idx]; const hash = im.hash || ''
-          const f = fmeta[idx] || {}
-          const t = Number(f.got_sec ?? f.want_sec ?? 0)
+          const im = imgs[idx]; const hash = im.hash || ''; const f = fmeta[idx] || {}; const t = Number(f.got_sec ?? f.want_sec ?? 0)
           newFrames.push({ index: idx, t, hash, subtitle: lineAt(t) })
           if (hash) newHashes.push(hash)
           newImgs.push({ mimeType: im.mimeType || 'image/jpeg', data: Buffer.from(im.data, 'base64') })
@@ -724,56 +1152,30 @@ export function apply(ctx) {
         for (let i = 0; i < imgs.length; i++) {
           if (!explicitAt && newFrames.length >= targetCount) break
           const im = imgs[i]; const hash = im.hash || ''
-          // auto mode: skip near-black frames (fade-out / end card) and move on to the next candidate
           if (!explicitAt && typeof im.luma === 'number' && im.luma < 14) { skippedDark++; continue }
-          // 1) filter out anything unchanged vs the previously delivered batch
           if (!explicitAt && hash && baseline.length) {
             let minD = 64
             for (const h of baseline) { const d = hamHex(h, hash); if (d < minD) minD = d }
             if (minD <= HAM_THRESHOLD) continue
           }
-          // 2) prefer visually distinct frames inside this batch
-          let dup = false
-          if (!explicitAt && hash) for (const h of newHashes) if (hamHex(h, hash) <= HAM_THRESHOLD) { dup = true; break }
-          if (dup) { if (!baseline.length) reserve.push(i); continue }
+          if (!explicitAt && hash) { let dup = false; for (const h of newHashes) if (hamHex(h, hash) <= HAM_THRESHOLD) { dup = true; break }; if (dup) continue }
           pushFrame(i)
         }
-        // 3) first batch only: if distinct candidates are fewer than the user's minimum, top up with reserve frames
-        if (!explicitAt && !baseline.length) {
-          const need = Math.min(targetCount, framePrefs.minFrames)
-          for (const idx of reserve) { if (newFrames.length >= need) break; pushFrame(idx) }
-        }
-        const frameInfo = {
-          status: 'ok', total: imgs.length, changed: newFrames.length, frames: newFrames, hashThreshold: HAM_THRESHOLD, explicitAt, skippedDark,
-          targetCount, minFrames: framePrefs.minFrames, maxFrames: framePrefs.maxFrames,
-          note: explicitAt ? '按指定时间点取帧（不做历史去重）' : ('自动取帧按设置范围：最少 ' + framePrefs.minFrames + ' 张、最多 ' + framePrefs.maxFrames + ' 张，本次目标 ' + targetCount + ' 张。只返回与上次交付相比有明显变化、且不是黑场的帧（dHash 汉明距离 > 8）；首次优先取互不重复的画面，不足最少张数时用相近候选补足；重复调用只补新变化帧、没变就不给图'),
-        }
-        if (targets) frameInfo.candidates = targets.length
+        const frameInfo = { status: 'ok', total: imgs.length, changed: newFrames.length, frames: newFrames, explicitAt, ...(skippedDark ? { skippedDark } : {}), ...(targets ? { candidates: targets.length } : {}) }
+        frameInfo.note = explicitAt ? '按指定时刻取帧（不做历史去重）' : (newFrames.length ? '只返回与上次交付不同且不是黑场的画面；相同的画面不重复发。' : '没有发现新的、与之前不同的画面（画面变化不多）；不重复发旧图。')
+        if (!explicitAt && newFrames.length < targetCount && newFrames.length > 0) frameInfo.note += ' 这次画面变化不多，只有 ' + newFrames.length + ' 张不同画面，不用相同图凑数。'
         out.frames = frameInfo
-        if (!newImgs.length) { out.frames.note = '画面与上次交付相比没有明显变化，本次不返回图片（自动取帧目标 ' + targetCount + ' 张；最少 ' + framePrefs.minFrames + '、最多 ' + framePrefs.maxFrames + '）'; saveState(); return out }
-        const attachments = ctx.get('attachments')
-        const llm = ctx.get('llm')
-        let canImage = false
-        if (attachments?.saveImages && llm?.resolveModelInfo) {
-          try {
-            const routed = exec?.agent?.session?.requestHeader?.()?.config
-            const provider = routed?.provider ?? exec?.agent?.options?.provider
-            const model = routed?.model ?? exec?.agent?.options?.model
-            const info = await llm.resolveModelInfo(provider, model, exec?.signal)
-            canImage = Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
-          } catch { canImage = false }
-        }
-        if (!canImage) { out.frames.imageAttached = false; out.frames.imageSkipReason = '当前模型不支持图片输入或 attachments/llm 服务不可用；本次未交付图片，去重状态未推进'; saveState(); return out }
-        try {
-          const refs = await attachments.saveImages(newImgs.map((x) => ({ data: x.data, mediaType: x.mimeType })))
-          out.images = refs; out.frames.imageAttached = true
-          // commit the baseline only after the images were actually handed over
-          st.lastBatchHashes = [...newHashes]
-          st.framesAt = Date.now()
-          for (let k = 0; k < newFrames.length; k++) { try { mkdirSync(join(FRAMES, bvid), { recursive: true }); writeFileSync(join(FRAMES, bvid, (newFrames[k].hash || ('f' + newFrames[k].index)) + '.jpg'), newImgs[k].data) } catch { } }
-          saveState()
-        } catch (e) { out.frames.imageAttached = false; out.frames.imageSkipReason = 'saveImages failed: ' + (e?.message || e); saveState() }
-      } else saveState()
+        if (!newImgs.length) { if (stateDirty) writeStateFile(sessionId, bvid, st); return out }
+        const ai = await saveImagesForModel(newImgs.map((x) => ({ data: x.data, mediaType: x.mimeType })), exec)
+        if (!ai.ok) { out.frames.imageAttached = false; out.frames.imageSkipReason = ai.reason; if (stateDirty) writeStateFile(sessionId, bvid, st); return out }
+        out.images = [...(Array.isArray(out.images) ? out.images : []), ...ai.refs]; out.frames.imageAttached = true
+        st.lastBatchHashes = [...newHashes]; st.framesAt = Date.now(); stateDirty = true
+        st.usage = st.usage && typeof st.usage === 'object' ? st.usage : {}
+        st.usage.detailFrames = (Number(st.usage.detailFrames) || 0) + newFrames.length
+        st.usage.detailFrameTimes = (Array.isArray(st.usage.detailFrameTimes) ? st.usage.detailFrameTimes : []).concat(newFrames.map((f) => f.t))
+        for (let k = 0; k < newFrames.length; k++) { try { mkdirSync(join(FRAMES, bvid), { recursive: true }); writeFileSync(join(FRAMES, bvid, (newFrames[k].hash || ('f' + newFrames[k].index)) + '.jpg'), newImgs[k].data) } catch { } }
+      }
+      if (stateDirty) writeStateFile(sessionId, bvid, st)
       return out
     },
   })
@@ -781,33 +1183,38 @@ export function apply(ctx) {
   // ---- tool 3: bili_brief ----
   tool({
     name: 'bili_brief',
-    description: '把本会话对某条视频的简报正文写入它的归档 brief.md（只写当前会话自己的归档，不碰其他会话的）。bvid 必须先用 bili_video 看过、归档已存在。'
-      + 'markdown 的写法：像观后感，不是流水账或会议纪要；第一人称“我”，以自然段落为主。'
-      + '必须包含：①开头一句话观感/态度，有温度；'
-      + '②它到底讲了什么：用自己的话保住原义、核心观点、关键例子、数字与结论，引用原话用 > 并带时间戳 [03:12]；'
-      + '③情绪与风格：情绪曲线、语气与用词、节奏留白、画面与配乐调性，看到的/听到的/推测的要分开写；'
-      + '④手法拆解 3–5 点：叙事结构、镜头与剪辑节奏、标题封面包装等真正起作用的点；'
-      + '⑤我能学什么：落到具体剪辑动作，最多 3 条；'
-      + '⑥存疑与证据边界：没字幕、没看画面或没听到音频就直说，不编造。'
-      + '十分钟内的视频约 500–800 字，更长的分节写。',
+    description: '写一份给人看的视频简报（观后感/短评/笔记），保存到本会话归档 brief.md。不传 markdown 时只列出当前可用的简报格式预设（含写作提示），不写文件；传 markdown 时保存。可以选一个适合内容的 preset，也可以不传 preset 按自己的理解自由写。不要硬把段子/娱乐写成论文；没看全、机器转写可能错字要如实写。',
     guidance: BRIEF_GUIDANCE,
     parameters: {
       bvid: { type: 'string', description: 'BV 号（或视频链接）' },
-      markdown: { type: 'string', description: '简报正文（Markdown），直接写正文，不要只写标题或大纲' },
+      markdown: { type: 'string', description: '可选：简报正文（Markdown，像观后感/短评/笔记，直接写正文）。不传时返回可用预设，不写文件。' },
+      preset: { type: 'string', description: '可选：选用哪个简报格式预设的 id（例如 review / short / knowledge / story）；不传就是自由写。' },
     },
     async execute(args, exec) {
       const sid = String(exec?.agent?.id || '')
       const bvid = normBvid(args?.bvid)
       if (!bvid) return { ok: false, error: '需要 BV 号或含 BV 号的链接' }
-      const md = String(args?.markdown ?? '').trim()
-      if (!md) return { ok: false, error: 'markdown 不能为空：请写完整的简报正文' }
-      if (md.length > 200000) return { ok: false, error: '简报过长（上限 200000 字）' }
+      const mdRaw = args?.markdown === undefined || args?.markdown === null ? '' : String(args.markdown)
+      const md = sanitizeWellFormed(mdRaw).trim()
+      if (!md) {
+        return { ok: true, bvid, presets: briefPresets.map((p) => ({ ...p })), note: '可以选一个适合这条视频的 preset；也可以不传 preset，按自己的理解自由写。调用 bili_brief(bvid, markdown, preset="id") 保存。' }
+      }
+      if (graphemeLength(md) > 200000) return { ok: false, error: '简报过长（上限 200000 字）' }
       const f = findArchiveDir(sid, bvid)
       if (!f) return { ok: false, error: '当前会话还没有这条视频的归档：先调用 bili_video(bvid) 看过再写简报' }
+      const presetId = args?.preset === undefined || args?.preset === null || args?.preset === '' ? '' : String(args.preset).trim()
+      let usedPreset = null
+      if (presetId) {
+        usedPreset = briefPresets.find((p) => p.id === presetId) || null
+        if (!usedPreset) return { ok: false, error: '找不到简报预设 "' + safeSlice(presetId, 40) + '"；可用预设：' + (briefPresets.map((p) => p.id).join('、') || '无') + '。也可以不传 preset 自由写。' }
+      }
       const file = join(f.dir, 'brief.md')
-      try { writeFileSync(file, md.replace(/\s+$/, '') + '\n', 'utf8') } catch (e) { return { ok: false, error: '写入简报失败：' + (e?.message || e) } }
-      log('brief written for ' + bvid + ' by ' + sid + ' (' + md.length + ' chars)')
-      return { ok: true, bvid, hasBrief: true, archive: { dir: f.dir, briefFile: file, sessionId: sid, chars: md.length, bytes: Buffer.byteLength(md, 'utf8') }, note: '简报已保存；侧边栏对应条目的「简报」按钮可以打开它' }
+      try { writeFileSync(file, md.replace(/\s+$/, '') + '\n', 'utf8') } catch (e) { return { ok: false, error: '写入简报失败：' + safeSlice(String(e?.message || e), 200) } }
+      const st = readStateFile(sid, bvid)
+      const cov = { v: 1, bvid, sessionId: sid, updatedAt: new Date().toISOString(), preset: usedPreset ? usedPreset.id : null, briefChars: md.length, briefBytes: Buffer.byteLength(md, 'utf8'), usage: st.usage && typeof st.usage === 'object' ? st.usage : null }
+      try { writeFileSync(join(f.dir, 'coverage.json'), JSON.stringify(cov, null, 2), 'utf8') } catch { }
+      log('brief written for ' + bvid + ' by ' + sid + ' (' + md.length + ' chars, preset=' + (usedPreset ? usedPreset.id : 'free') + ')')
+      return { ok: true, bvid, hasBrief: true, preset: usedPreset ? usedPreset.id : null, presetName: usedPreset ? usedPreset.name : null, archive: { dir: f.dir, briefFile: file, sessionId: sid, chars: md.length, bytes: Buffer.byteLength(md, 'utf8') }, note: '简报已保存' + (usedPreset ? '（使用预设：' + usedPreset.name + '）' : '（自由写作）') }
     },
   })
 
@@ -821,6 +1228,26 @@ export function apply(ctx) {
   } catch { }
   const isBound = (sid) => binding.sessions.some((s) => s.sessionId === sid)
   function saveBinding() { try { mkdirSync(CACHE, { recursive: true }); writeFileSync(CONFIG, JSON.stringify({ sessions: binding.sessions, updatedAt: new Date().toISOString() }, null, 2), 'utf8') } catch (e) { log('save config failed ' + e.message) } }
+  // A bound session can be deleted (or archived) outside the plugin. The persisted binding list must self-heal
+  // from the live main-session list; otherwise deleted sessions linger in the forwarding picker and mount count.
+  function pruneBindingAgainst(sess) {
+    if (!sess || sess.error || !Array.isArray(sess.list)) return false
+    const byId = new Map(sess.list.map((x) => [x.sessionId, x]))
+    const kept = []
+    const removed = []
+    for (const b of binding.sessions) {
+      const cur = byId.get(b.sessionId)
+      if (cur) kept.push({ sessionId: b.sessionId, title: cur.title || b.title || '' })
+      else removed.push(b.sessionId)
+    }
+    const changed = removed.length > 0 || kept.length !== binding.sessions.length || kept.some((b, i) => b.title !== binding.sessions[i].title)
+    if (!changed) return false
+    for (const id of removed) { try { detachAgent(id) } catch { } }
+    binding.sessions = kept
+    saveBinding()
+    if (removed.length) log('pruned no-longer-available bound sessions: ' + removed.join(', '))
+    return true
+  }
   function getToolsOf(agent) { try { return (agent && agent.ctx && typeof agent.ctx.get === 'function') ? agent.ctx.get('tools') : (agent && agent.ctx ? agent.ctx.tools : null) } catch { return null } }
   function detachAgent(sid) { const ds = attached.get(sid); if (ds) { for (const d of ds) { try { d() } catch { } } attached.delete(sid); log('tools detached from ' + sid) } }
   function attachAgent(agent) {
@@ -832,7 +1259,14 @@ export function apply(ctx) {
     const ds = []
     for (const spec of specs) {
       try {
-        const guarded = { ...spec, output: spec.output || textOutput, execute: async (args, exec) => { if (String(exec?.agent?.id || '') !== sid) return { ok: false, error: 'dsh-bili-lite 只挂载在已选中的会话，当前会话未启用' }; return spec.execute(args, exec) } }
+        const guarded = {
+          ...spec, output: spec.output || textOutput,
+          execute: async (args, exec) => {
+            if (String(exec?.agent?.id || '') !== sid) return { ok: false, error: 'dsh-bili-lite 只挂载在已选中的会话，当前会话未启用' }
+            const key = sid + '|' + (normBvid(args?.bvid) || ('raw:' + String(args?.bvid ?? '')))
+            return withKeyLock(key, () => spec.execute(args, exec))
+          },
+        }
         const reg = tr.register(defineTool(guarded))
         if (typeof reg === 'function') ds.push(reg)
       } catch (e) { log('register tool failed ' + spec.name + ': ' + (e?.message || e)) }
@@ -864,8 +1298,23 @@ export function apply(ctx) {
       return { list, hiddenSubagents: hidden }
     } catch (e) { return { list: [], hiddenSubagents: 0, error: String(e?.message || e) } }
   }
-  // startup diagnostic: confirm the main-session list is reachable (logged once)
-  try { const t = setTimeout(async () => { try { const r = await listMainSessions(); log('startup session scan: ' + (r.list ? r.list.length : 0) + ' main sessions' + (r.error ? ' error=' + r.error : '')) } catch (e) { log('startup session scan failed: ' + (e?.message || e)) } }, 2500); t.unref?.() } catch { }
+  // startup self-heal: confirm the main-session list is reachable, prune bindings for deleted/archived sessions,
+  // and attach tools to still-valid bound Agents. This does not wait for the sidebar to poll a snapshot.
+  try {
+    const t = setTimeout(async () => {
+      try {
+        const r = await listMainSessions()
+        log('startup session scan: ' + (r.list ? r.list.length : 0) + ' main sessions' + (r.error ? ' error=' + r.error : ''))
+        if (!r.error) {
+          const before = binding.sessions.length
+          pruneBindingAgainst(r)
+          if (binding.sessions.length !== before) log('startup binding prune: ' + before + ' -> ' + binding.sessions.length)
+          for (const a of getAgents()) { const id = String(a?.id || ''); if (isBound(id)) attachAgent(a) }
+        }
+      } catch (e) { log('startup session scan failed: ' + (e?.message || e)) }
+    }, 2500)
+    t.unref?.()
+  } catch { }
 
   // ---------- HTTP routes for sidebar UI ----------
   function readJsonBody(req) {
@@ -915,6 +1364,7 @@ export function apply(ctx) {
     if (action === 'snapshot') {
       const sess = await listMainSessions()
       if (sess.error && !snapWarned) { snapWarned = true; log('listMainSessions failed: ' + sess.error) }
+      pruneBindingAgainst(sess)
       const s = snapshot(sess.list)
       s.boundSessions = binding.sessions.map((b) => ({ ...b, attached: attached.has(b.sessionId) }))
       const first = binding.sessions[0]
@@ -924,15 +1374,35 @@ export function apply(ctx) {
       s.account = (s.loggedIn && authState.username) ? { username: authState.username, uid: authState.uid } : null
       s.accountPending = !!(s.loggedIn && !authState.username)
       s.framePrefs = { minFrames: framePrefs.minFrames, maxFrames: framePrefs.maxFrames }
+      s.watchPrefs = { ...watchPrefs }
+      s.briefPresets = briefPresets.map((p) => ({ ...p }))
       return { ok: true, data: s }
     }
     if (action === 'set_frame_prefs') {
       const v = validateFramePrefs(body)
       if (!v.ok) return { ok: false, error: v.error }
       const prev = framePrefs
-      try { saveFramePrefs(v.value); framePrefs = v.value } catch (e) { framePrefs = prev; return { ok: false, error: '保存取帧设置失败：' + String(e?.message || e).slice(0, 200) } }
+      try { savePrefs(v.value, watchPrefs, briefPresets); framePrefs = v.value } catch (e) { framePrefs = prev; return { ok: false, error: '保存取帧设置失败：' + safeSlice(String(e?.message || e), 200) } }
       log('frame prefs updated: min=' + framePrefs.minFrames + ' max=' + framePrefs.maxFrames)
       return { ok: true, data: { framePrefs } }
+    }
+    if (action === 'set_watch_prefs') {
+      const src = body?.watchPrefs && typeof body.watchPrefs === 'object' && !Array.isArray(body.watchPrefs) ? body.watchPrefs : body
+      const v = validateWatchPrefs(src)
+      if (!v.ok) return { ok: false, error: v.error }
+      const prev = watchPrefs
+      try { savePrefs(framePrefs, v.value, briefPresets); watchPrefs = v.value } catch (e) { watchPrefs = prev; return { ok: false, error: '保存看片设置失败：' + safeSlice(String(e?.message || e), 200) } }
+      log('watch prefs updated: shortMaxMin=' + watchPrefs.shortMaxMin + ' mediumMaxMin=' + watchPrefs.mediumMaxMin + ' pageChars=' + watchPrefs.subtitleCharsPerPage)
+      return { ok: true, data: { watchPrefs: { ...watchPrefs } } }
+    }
+    if (action === 'set_brief_presets') {
+      const src = body?.presets !== undefined ? body.presets : (Array.isArray(body) ? body : null)
+      const v = validateBriefPresets(src)
+      if (!v.ok) return { ok: false, error: v.error }
+      const prev = briefPresets
+      try { savePrefs(framePrefs, watchPrefs, v.value); briefPresets = v.value } catch (e) { briefPresets = prev; return { ok: false, error: '保存简报预设失败：' + safeSlice(String(e?.message || e), 200) } }
+      log('brief presets updated: count=' + briefPresets.length)
+      return { ok: true, data: { briefPresets: briefPresets.map((p) => ({ ...p })) } }
     }
     if (action === 'bind_session') {
       let ids
@@ -942,6 +1412,7 @@ export function apply(ctx) {
       ids = [...new Set(ids)]
       const sess = await listMainSessions()
       if (sess.error) return { ok: false, error: '取会话列表失败：' + sess.error }
+      pruneBindingAgainst(sess)
       const byId = new Map((sess.list || []).map((s) => [s.sessionId, s]))
       const bad = ids.filter((id) => !byId.has(id) && !isBound(id))
       if (bad.length) return { ok: false, error: '包含找不到或不可选的主会话：' + bad.join(', ') }
@@ -983,6 +1454,12 @@ export function apply(ctx) {
     if (action === 'forward') {
       const bvid = normBvid(body?.bvid); if (!bvid) return { ok: false, error: '需要一个有效的 BV 号' }
       const sid = String(body?.sessionId || '')
+      const sess = await listMainSessions()
+      if (!sess.error && Array.isArray(sess.list) && !sess.list.some((x) => x.sessionId === sid)) {
+        pruneBindingAgainst(sess)
+        return { ok: false, error: '目标会话已不存在或不可用（可能已被删除/归档），请刷新会话列表后重选' }
+      }
+      if (!sess.error) pruneBindingAgainst(sess)
       if (!isBound(sid)) return { ok: false, error: '只能转发给已勾选使用 dsh-bili-lite 的主会话' }
       const title = (binding.sessions.find((s) => s.sessionId === sid) || {}).title || ''
       const link = 'https://www.bilibili.com/video/' + bvid + '/'
@@ -991,7 +1468,7 @@ export function apply(ctx) {
       let a = null
       try { a = await ensureAgentFor(sid) } catch (e) { a = null }
       if (!a || typeof a.followup !== 'function') return { ok: false, error: '目标会话当前不可用，无法发送（' + sid + '）' }
-      try { a.followup(message) } catch (e) { return { ok: false, error: '发送失败：' + String(e?.message || e).slice(0, 240) } }
+      try { a.followup(message) } catch (e) { return { ok: false, error: '发送失败：' + safeSlice(String(e?.message || e), 240) } }
       log('forwarded video ' + bvid + ' -> ' + sid)
       return { ok: true, data: { bvid, sessionId: sid, sessionTitle: title, text } }
     }
@@ -1100,4 +1577,12 @@ export function apply(ctx) {
   log('dsh-bili-lite mounted. cache=' + CACHE + ' archive=' + ARCHIVE_ROOT + ' loggedIn=' + existsSync(AUTH_FILE))
 }
 
-export { decideAudioFirst, normBvid, friendlyAuthError, slugTitle, monthKey, MUSIC_TIDS, hamHex, normalizeFramePrefs, validateFramePrefs, pickAutoFrameTimes }
+export {
+  decideAudioFirst, normBvid, friendlyAuthError, slugTitle, monthKey, MUSIC_TIDS, hamHex,
+  normalizeFramePrefs, validateFramePrefs, pickAutoFrameTimes,
+  loadPrefs, savePrefs,
+  normalizeWatchPrefs, validateWatchPrefs, classifyVideoTier, chooseWatchMode, shouldAutoTranscribe,
+  pageText, pageLines, sliceByGrapheme, splitGraphemes, graphemeLength, sanitizeWellFormed, isWellFormedText,
+  encodeCursor, decodeCursor, WATCH_DEFAULTS, WATCH_LIMITS,
+  defaultBriefPresets, normalizeBriefPresets, validateBriefPresets, BRIEF_PRESET_LIMITS,
+}

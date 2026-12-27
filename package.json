@@ -1,6 +1,6 @@
 {
   "name": "dsh-bili-lite",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "把一条 B 站视频读成一份能直接用的简报：在选中的 DSH 主会话里读简介、AI 字幕、热评、封面与关键帧，按会话归档并生成简报；支持本机音频转写、历史/收藏与一键转发。",
   "type": "module",
   "license": "MIT",
@@ -43,7 +43,7 @@
     "LICENSE-c1overzz.txt"
   ],
   "scripts": {
-    "test": "node --test tests/unit.test.mjs"
+    "test": "node --test tests/unit.test.mjs tests/watch-policy.test.mjs tests/prefs.test.mjs tests/brief-presets.test.mjs"
   },
   "engines": {
     "node": ">=22",

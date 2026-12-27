@@ -30,6 +30,74 @@ window.__ModuleLoader__.load({
     // 取帧数量：snapshot.framePrefs 暂缺时兜底默认 4 / 8；允许范围与宿主校验保持一致
     const DEFAULT_FRAME_PREFS = { minFrames: 4, maxFrames: 8 }
     const FRAME_LIMITS = { minLow: 1, minHigh: 12, maxLow: 1, maxHigh: 24 }
+    // 自适应看片：snapshot.watchPrefs 暂缺或非法时的兜底默认值；字段 / 范围 / 中文名与宿主 lib/watch-policy.mjs 保持一致（6 个字段）
+    const DEFAULT_WATCH_PREFS = {
+      shortMaxMin: 5,
+      mediumMaxMin: 15,
+      subtitleCharsPerPage: 8000,
+      probeTiles: 24,
+      windowTiles: 16,
+  detailFramesPerBatch: 12,
+    }
+    const WATCH_FIELD_ORDER = ['shortMaxMin', 'mediumMaxMin', 'subtitleCharsPerPage', 'probeTiles', 'windowTiles', 'detailFramesPerBatch']
+    const WATCH_LIMITS = {
+      shortMaxMin: { min: 1, max: 14 },
+      mediumMaxMin: { min: 2, max: 60 },
+      subtitleCharsPerPage: { min: 2000, max: 16000 },
+      probeTiles: { min: 6, max: 36 },
+      windowTiles: { min: 4, max: 24 },
+      detailFramesPerBatch: { min: 1, max: 12 },
+    }
+    const WATCH_FIELD_LABELS = {
+      shortMaxMin: '短视频上限',
+      mediumMaxMin: '中视频上限',
+      subtitleCharsPerPage: '单页字幕字数',
+      probeTiles: '长片联络表格数',
+      windowTiles: '中片联络表格数',
+      detailFramesPerBatch: '单次高清关键帧上限',
+    }
+    // 设置页「自适应看片」卡片的分组（只影响展示顺序、单位与 hint；校验 / 规范化按上面的完整字段表进行）
+    const WATCH_GROUPS = [
+      { title: '档位', fields: [
+        { key: 'shortMaxMin', unit: '分钟', hint: '不超过该时长的视频按短视频直接读字幕。' },
+        { key: 'mediumMaxMin', unit: '分钟', hint: '超过该时长算长片；必须大于短视频上限。' },
+      ] },
+      { title: '分页与画面', fields: [
+        { key: 'subtitleCharsPerPage', unit: '字', hint: '单页字幕最多读取这么多字，超出会自动分页。' },
+        { key: 'probeTiles', unit: '格', hint: '长片先看一张带时间码的全片联络表，最多抽样这么多格画面。' },
+        { key: 'windowTiles', unit: '格', hint: '中片全片联络表与后续分段联络表，最多抽样这么多格画面。' },
+  { key: 'detailFramesPerBatch', unit: '张', hint: '单次最多查看多少张高清关键帧（默认 12）。长片可以分多轮取帧。' },
+      ] },
+    ]
+    // 简报格式预设：与宿主 lib/brief-presets.mjs 的默认值 / 限制 / id 规则保持一致；预设可选，空数组合法（只自由写）
+    const BRIEF_PRESET_LIMITS = { maxPresets: 30, name: 40, when: 160, prompt: 4000, id: 32 }
+    const BRIEF_PRESET_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/
+    const DEFAULT_BRIEF_PRESETS = [
+      {
+        id: 'review',
+        name: '深度观后感',
+        when: '剧情片、纪录片、知识或观点类视频，有值得细品的内容，想认真聊聊感受和亮点时。',
+        prompt: '像看完后认真写的一段观后感：开头先给一句真实、有温度的观感；用自己的话讲清它讲了什么、核心观点/例子/结论（引用原话带时间戳）；再谈情绪与风格、觉得真正起作用的 2–4 个亮点或手法；最后写“我能学到什么”（如果有）和证据边界。不写流水账，不为凑数硬拆手法。',
+      },
+      {
+        id: 'short',
+        name: '轻松短评',
+        when: '段子、搞笑短视频、MAD/手书、音乐或娱乐向内容；想轻松分享笑点/氛围而不是写长文时。',
+        prompt: '像朋友分享：几句话或一小段即可——最好笑的梗、最打动你的地方、画面/配音的氛围、适合谁看或推荐度。不要硬套分析模板，不要把段子拆成论文；引用一两句原话带时间戳，注明只看了什么（字幕/画面/音频）。',
+      },
+      {
+        id: 'knowledge',
+        name: '知识笔记',
+        when: '教程、讲座、科普、口播知识类视频；想留下步骤和要点、以后照做时。',
+        prompt: '先一句话给结论/价值；再用清晰小点记核心方法、步骤、关键数字、例子和注意事项；可整理成“可照做清单”；引用原话带时间戳。最后写清证据边界：是否有真实演示画面、口播/转写是否可能错字、哪些没验证。',
+      },
+      {
+        id: 'story',
+        name: '剧情梳理',
+        when: '长剧情、手书、合集或角色关系复杂的视频；想理清人物、事件和伏笔时。',
+        prompt: '先一句真实感受；用分段时间线或按人物感情线讲清主要人物、事件因果、关键设定、伏笔与回收、结局与主题；关键原话/场景带时间戳；画面、配音、推测分开写。最后写清观看范围与未验证处（没字幕/只听转写/只抽看画面等）。不机械拆剪辑手法，除非它确实值得讲。',
+      },
+    ]
 
     // =====================================================================
     // 小工具（纯函数，不碰 DOM）
@@ -197,6 +265,160 @@ window.__ModuleLoader__.load({
       if (max < FRAME_LIMITS.maxLow || max > FRAME_LIMITS.maxHigh) return { ok: false, error: '最多取帧数需在 1–24 之间' }
       if (min > max) return { ok: false, error: '最少取帧数不能大于最多取帧数' }
       return { ok: true, minFrames: min, maxFrames: max }
+    }
+
+    // 把 snapshot.watchPrefs / set_watch_prefs 返回的 watchPrefs 规范化为 6 字段对象：
+    // 缺失或非法时兜底默认值，四舍五入并钳制到允许范围；mediumMaxMin <= shortMaxMin 时修复为 shortMaxMin + 1（与宿主 normalizeWatchPrefs 一致）
+    function normalizeWatchPrefs(value) {
+      const src = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+      const out = {}
+      for (let i = 0; i < WATCH_FIELD_ORDER.length; i++) {
+        const key = WATCH_FIELD_ORDER[i]
+        const lim = WATCH_LIMITS[key]
+        let n = Math.round(Number(src[key]))
+        if (!Number.isFinite(n)) n = DEFAULT_WATCH_PREFS[key]
+        out[key] = Math.max(lim.min, Math.min(lim.max, n))
+      }
+      if (out.mediumMaxMin <= out.shortMaxMin) {
+        out.mediumMaxMin = Math.min(WATCH_LIMITS.mediumMaxMin.max, out.shortMaxMin + 1)
+      }
+      return out
+    }
+
+    // 自适应看片输入校验（严格）：6 个字段都必须能转成整数且在范围内；短视频上限 < 中视频上限。
+    // 返回 { ok:true, value }（value 为 6 个数字字段）或 { ok:false, error }；错误文案与宿主 validateWatchPrefs 一致。
+    function validateWatchPrefs(input) {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, error: '看片设置必须是一个对象' }
+      const out = {}
+      for (let i = 0; i < WATCH_FIELD_ORDER.length; i++) {
+        const key = WATCH_FIELD_ORDER[i]
+        const lim = WATCH_LIMITS[key]
+        const raw = input[key]
+        const n = typeof raw === 'number' ? raw : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN)
+        if (!Number.isInteger(n)) return { ok: false, error: WATCH_FIELD_LABELS[key] + '必须是整数' }
+        if (n < lim.min || n > lim.max) return { ok: false, error: WATCH_FIELD_LABELS[key] + '需在 ' + lim.min + '–' + lim.max + ' 之间' }
+        out[key] = n
+      }
+      if (out.shortMaxMin >= out.mediumMaxMin) return { ok: false, error: '短视频上限必须小于中视频上限' }
+      return { ok: true, value: out }
+    }
+
+    // 设置页 6 个输入框的字符串值（从规范化后的 watchPrefs 来）
+    function watchInputsOf(prefs) {
+      const out = {}
+      for (let i = 0; i < WATCH_FIELD_ORDER.length; i++) {
+        const key = WATCH_FIELD_ORDER[i]
+        out[key] = String(prefs[key])
+      }
+      return out
+    }
+
+    // ---- 简报格式预设（纯函数；规则 / 中文错误与宿主 lib/brief-presets.mjs 一致）----
+    // 清理孤立代理项（优先用 String#toWellFormed，老环境退回逐码元扫描），保证 JSON.stringify 不携带未配对转义
+    function sanitizeWellFormedText(text) {
+      const s = String(text == null ? '' : text)
+      if (typeof s.toWellFormed === 'function') return s.toWellFormed()
+      let out = ''
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i)
+        if (c >= 0xD800 && c <= 0xDBFF) {
+          const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+          if (next >= 0xDC00 && next <= 0xDFFF) { out += s.charAt(i) + s.charAt(i + 1); i++ } else out += '\uFFFD'
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+          out += '\uFFFD'
+        } else {
+          out += s.charAt(i)
+        }
+      }
+      return out
+    }
+    let briefGraphemeSegmenter
+    // 按字素簇拆分（与宿主 splitGraphemes 一致；Intl.Segmenter 不可用时退回码点近似）
+    function splitBriefGraphemes(text) {
+      const s = String(text == null ? '' : text)
+      try {
+        if (typeof Intl !== 'undefined' && Intl && typeof Intl.Segmenter === 'function') {
+          if (!briefGraphemeSegmenter) briefGraphemeSegmenter = new Intl.Segmenter('und', { granularity: 'grapheme' })
+          const out = []
+          for (const seg of briefGraphemeSegmenter.segment(s)) out.push(seg.segment)
+          return out
+        }
+      } catch (e) { /* fall through to code points */ }
+      return Array.from(s)
+    }
+    function briefGraphemeLength(text) {
+      return splitBriefGraphemes(sanitizeWellFormedText(text)).length
+    }
+    // 清理孤立代理项并 trim；len 按字素簇计（与宿主 cleanText + graphemeLength 一致）
+    function cleanBriefText(value) {
+      const text = sanitizeWellFormedText(value == null ? '' : value).trim()
+      return { text: text, len: briefGraphemeLength(text) }
+    }
+    function defaultBriefPresets() {
+      return DEFAULT_BRIEF_PRESETS.map((p) => ({ id: p.id, name: p.name, when: p.when, prompt: p.prompt }))
+    }
+    // 读取快照时的宽容规范化（与宿主 normalizeBriefPresets 一致）：
+    // 缺省 / 非数组 → 4 个默认预设；显式 [] 保持为空；丢弃不合法或重复 id 的项；最多 30 个
+    function normalizeBriefPresets(input) {
+      if (!Array.isArray(input)) return defaultBriefPresets()
+      const out = []
+      const seen = new Set()
+      for (let i = 0; i < input.length; i++) {
+        const raw = input[i]
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+        const id = String(raw.id == null ? '' : raw.id).trim()
+        const name = cleanBriefText(raw.name)
+        const when = cleanBriefText(raw.when)
+        const prompt = cleanBriefText(raw.prompt)
+        if (!BRIEF_PRESET_ID_RE.test(id) || seen.has(id) || !name.text || name.len > BRIEF_PRESET_LIMITS.name || when.len > BRIEF_PRESET_LIMITS.when || !prompt.text || prompt.len > BRIEF_PRESET_LIMITS.prompt) continue
+        seen.add(id)
+        out.push({ id: id, name: name.text, when: when.text, prompt: prompt.text })
+        if (out.length >= BRIEF_PRESET_LIMITS.maxPresets) break
+      }
+      return out
+    }
+    // 保存前的严格校验（与宿主 validateBriefPresets 一致）：数组 0–30 个，每项 id/name/when/prompt 合法；
+    // 返回 { ok:true, value }（value 只含 4 个清理后的字符串字段）或 { ok:false, error }（中文错误文案）
+    function validateBriefPresets(input) {
+      if (!Array.isArray(input)) return { ok: false, error: '简报预设必须是一个数组' }
+      if (input.length > BRIEF_PRESET_LIMITS.maxPresets) return { ok: false, error: '简报预设最多 ' + BRIEF_PRESET_LIMITS.maxPresets + ' 个' }
+      const out = []
+      const seen = new Set()
+      for (let i = 0; i < input.length; i++) {
+        const raw = input[i]
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, error: '第 ' + (i + 1) + ' 个简报预设格式无效' }
+        const id = String(raw.id == null ? '' : raw.id).trim()
+        if (!BRIEF_PRESET_ID_RE.test(id)) return { ok: false, error: '第 ' + (i + 1) + ' 个预设的 id 只能用 1–32 位字母、数字、_ 或 -' }
+        if (seen.has(id)) return { ok: false, error: '简报预设 id 重复：' + id }
+        seen.add(id)
+        const name = cleanBriefText(raw.name)
+        const when = cleanBriefText(raw.when)
+        const prompt = cleanBriefText(raw.prompt)
+        if (!name.text) return { ok: false, error: '第 ' + (i + 1) + ' 个预设的名称不能为空' }
+        if (name.len > BRIEF_PRESET_LIMITS.name) return { ok: false, error: '预设名称最多 ' + BRIEF_PRESET_LIMITS.name + ' 个字' }
+        if (when.len > BRIEF_PRESET_LIMITS.when) return { ok: false, error: '预设“适用场景”最多 ' + BRIEF_PRESET_LIMITS.when + ' 个字' }
+        if (!prompt.text) return { ok: false, error: '第 ' + (i + 1) + ' 个预设的写作提示不能为空' }
+        if (prompt.len > BRIEF_PRESET_LIMITS.prompt) return { ok: false, error: '预设写作提示最多 ' + BRIEF_PRESET_LIMITS.prompt + ' 个字' }
+        out.push({ id: id, name: name.text, when: when.text, prompt: prompt.text })
+      }
+      return { ok: true, value: out }
+    }
+    // 表单状态（每项 4 个字符串字段；id 只读展示）
+    function briefRowsOf(list) {
+      const arr = Array.isArray(list) ? list : []
+      return arr.map((p) => ({
+        id: String(p && p.id != null ? p.id : ''),
+        name: String(p && p.name != null ? p.name : ''),
+        when: String(p && p.when != null ? p.when : ''),
+        prompt: String(p && p.prompt != null ? p.prompt : ''),
+      }))
+    }
+    // 新增预设时生成唯一 id：custom-1、custom-2…（跳过已占用的 id，始终符合 BRIEF_PRESET_ID_RE）
+    function nextCustomPresetId(rows) {
+      const used = new Set((Array.isArray(rows) ? rows : []).map((p) => String(p && p.id != null ? p.id : '')))
+      let n = 1
+      while (used.has('custom-' + n)) n += 1
+      return 'custom-' + n
     }
 
     // login_status 的 detail 只作辅助小字：不直接展示整段原始 JSON；折叠空白并截断到 140 字
@@ -864,6 +1086,22 @@ window.__ModuleLoader__.load({
       const [frameDirty, setFrameDirty] = useState(false) // 用户正在编辑（有未保存修改）：5 秒快照轮询不回写输入框，避免覆盖输入
       const [frameSaving, setFrameSaving] = useState(false) // set_frame_prefs 请求在途：保存按钮禁用
       const [frameError, setFrameError] = useState(null) // 本地校验或保存失败的中文提示
+      // 自适应看片：初始值来自 normalizeWatchPrefs(snap.watchPrefs)；6 个输入框保存为字符串，提交前再本地严格校验
+      const snapWatchPrefs = normalizeWatchPrefs(snap.watchPrefs)
+      const snapWatchKey = WATCH_FIELD_ORDER.map((key) => snapWatchPrefs[key]).join('|')
+      const [watchInputs, setWatchInputs] = useState(() => watchInputsOf(snapWatchPrefs))
+      const [watchDirty, setWatchDirty] = useState(false) // 用户正在编辑（有未保存修改）：5 秒快照轮询不回写输入框，避免覆盖输入
+      const [watchSaving, setWatchSaving] = useState(false) // set_watch_prefs 请求在途：保存按钮与输入框禁用
+      const [watchError, setWatchError] = useState(null) // 本地校验或保存失败的中文提示
+      // 简报格式预设：初始值来自 normalizeBriefPresets(snap.briefPresets)；表单每项 4 个字符串字段，提交前再本地严格校验
+      const snapBriefPresets = normalizeBriefPresets(snap.briefPresets)
+      const snapBriefKey = JSON.stringify(snapBriefPresets)
+      const [briefRows, setBriefRows] = useState(() => briefRowsOf(snapBriefPresets))
+      const [briefSaving, setBriefSaving] = useState(false) // set_brief_presets 请求在途：弹窗保存 / 删除 / 恢复默认
+      const [briefError, setBriefError] = useState(null) // 本地校验或保存失败的中文提示
+      const [briefOpenId, setBriefOpenId] = useState(null) // 下拉框当前选中的预设 id；null 时显示第一项
+      const [briefModal, setBriefModal] = useState(null) // { mode: 'edit' | 'add', draft: { id, name, when, prompt } }：编辑/新增弹窗草稿
+      const [briefModalError, setBriefModalError] = useState(null) // 弹窗内本地校验错误
       const mountedRef = useRef(true)
       const pickerRef = useRef(null) // 下拉整体（触发器 + 面板 + 错误块），用于判断点击是否在外部
       const triggerRef = useRef(null) // 触发按钮；Esc 关闭后把焦点还给它
@@ -889,6 +1127,20 @@ window.__ModuleLoader__.load({
         setFrameMin(String(snapFrameMin))
         setFrameMax(String(snapFrameMax))
       }, [snapFrameMin, snapFrameMax, frameDirty, frameSaving])
+
+      // 快照刷新（每 5 秒 / 手动刷新）时同步自适应看片设置：仅在用户没有未保存修改、也没有保存在途时回写
+      useEffect(() => {
+        if (watchDirty || watchSaving) return
+        setWatchInputs(watchInputsOf(snapWatchPrefs))
+      }, [snapWatchKey, watchDirty, watchSaving])
+
+      // 快照刷新（每 5 秒 / 手动刷新）时同步简报格式预设：保存在途时不回写；弹窗草稿独立，不会被快照覆盖
+      useEffect(() => {
+        if (briefSaving) return
+        const nextRows = briefRowsOf(snapBriefPresets)
+        setBriefRows(nextRows)
+        setBriefOpenId((cur) => (cur && nextRows.some((p) => p.id === cur) ? cur : null))
+      }, [snapBriefKey, briefSaving])
 
       // 清掉已排定的自动重试定时器（不改变重试预算）
       const clearRetryTimer = () => {
@@ -1348,9 +1600,282 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'bl-btn primary', disabled: frameSaving, onClick: saveFramePrefs }, frameSaving ? '保存中…' : '保存')),
         frameErrorBlock)
 
+      // ---------- 自适应看片：档位边界、字幕分页、联络表格数与单次高清关键帧上限（6 个字段一起保存） ----------
+      const onWatchInput = (key, value) => {
+        setWatchDirty(true)
+        setWatchInputs((prev) => Object.assign({}, prev, { [key]: value }))
+        if (watchError) setWatchError(null)
+      }
+      const saveWatchPrefs = async () => {
+        if (watchSaving) return
+        const check = validateWatchPrefs(watchInputs)
+        if (!check.ok) {
+          // 本地校验不通过：只显示中文错误，不发请求
+          setWatchError('保存失败：' + check.error)
+          return
+        }
+        setWatchError(null)
+        setWatchSaving(true)
+        let r
+        try { r = await postUi('set_watch_prefs', check.value) }
+        catch (e) { r = { ok: false, error: msgOf(e) } }
+        if (!mountedRef.current) return
+        if (!r.ok) {
+          // 失败：保留用户输入与 dirty 状态，显示中文错误
+          setWatchSaving(false)
+          setWatchError('保存失败：' + (r.error || '未知错误'))
+          return
+        }
+        // 成功：以宿主返回的 watchPrefs 为准回写 6 个输入框（缺失时退回本次提交值），并立即写回上层 snapshot，随后再拉一次快照校准
+        const savedRaw = r.data && r.data.watchPrefs
+        const saved = normalizeWatchPrefs(savedRaw || check.value)
+        setWatchInputs(watchInputsOf(saved))
+        if (typeof props.onWatchPrefsPatch === 'function') props.onWatchPrefsPatch(saved)
+        if (typeof props.onNotice === 'function') props.onNotice('success', '看片设置已保存')
+        setWatchDirty(false)
+        setWatchSaving(false)
+        if (typeof props.onRefresh === 'function') {
+          try {
+            const p = props.onRefresh()
+            if (p && typeof p.catch === 'function') p.catch(() => { /* 快照刷新失败由上层提示，不影响保存成功 */ })
+          } catch (e) { /* 刷新失败不影响保存成功 */ }
+        }
+      }
+      const watchErrorBlock = watchError ? h('div', { className: 'bl-err-text', role: 'alert' }, watchError) : null
+      const watchPrefsCard = h('section', { className: 'bl-card' },
+        h('div', { className: 'bl-card-head' },
+          h('h2', { className: 'bl-card-title', title: '短视频给少量不同关键帧，中/长视频先给一张带时间码的联络表；长文字自动分页，无字幕时自动尝试本机转写。' }, '自适应看片'),
+          h('span', { className: 'bl-pill ' + (watchDirty ? 'warn' : 'idle') },
+            watchSaving ? '保存中…' : (watchDirty ? '有未保存的修改' : ('短视频 ≤ ' + snapWatchPrefs.shortMaxMin + ' 分钟 · 中视频 ≤ ' + snapWatchPrefs.mediumMaxMin + ' 分钟')))),
+        h('p', { className: 'bl-desc', id: 'bl-watch-prefs-desc' }, '按视频时长和字幕量自动选择看片方式：短视频直接读字幕，给少量不同关键帧；中长视频先看一张带时间码的联络表，再按需看高清关键帧。长字幕会自动分页，无字幕时自动尝试本机转写。'),
+        h('div', { className: 'bl-watch-groups' },
+          WATCH_GROUPS.map((group) =>
+            h('div', { className: 'bl-watch-group', key: group.title },
+              h('h3', { className: 'bl-watch-group-title' }, group.title),
+              h('div', { className: 'bl-frame-fields' },
+                group.fields.map((f) => {
+                  const lim = WATCH_LIMITS[f.key]
+                  const label = WATCH_FIELD_LABELS[f.key]
+                  const inputId = 'bl-watch-' + f.key
+                  const rangeText = lim.min + '–' + lim.max + ' ' + f.unit
+                  return h('div', { className: 'bl-frame-field', key: f.key },
+                    h('label', { className: 'bl-frame-label', htmlFor: inputId }, label + '（' + rangeText + '）'),
+                    h('input', {
+                      id: inputId,
+                      className: 'bl-num-input',
+                      type: 'number',
+                      min: lim.min,
+                      max: lim.max,
+                      step: 1,
+                      inputMode: 'numeric',
+                      value: watchInputs[f.key] == null ? '' : watchInputs[f.key],
+                      disabled: watchSaving,
+                      'aria-label': label + '（' + rangeText + '）',
+                      'aria-describedby': 'bl-watch-prefs-desc ' + inputId + '-hint',
+                      onChange: (e) => onWatchInput(f.key, e && e.target ? String(e.target.value) : ''),
+                    }),
+                    h('span', { className: 'bl-watch-hint', id: inputId + '-hint' }, f.hint))
+                })
+              )
+            )
+          )
+        ),
+        h('div', { className: 'bl-btn-row' },
+          h('button', { type: 'button', className: 'bl-btn primary', disabled: watchSaving, onClick: saveWatchPrefs }, watchSaving ? '保存中…' : '保存')),
+        watchErrorBlock)
+
+      // ---------- 简报格式预设：下拉 + 编辑/新增弹窗 + 删除/恢复默认；每次保存只落盘当前这一项 ----------
+      const activeBrief = briefRows.find((p) => p.id === briefOpenId) || briefRows[0] || null
+      const briefAtLimit = briefRows.length >= BRIEF_PRESET_LIMITS.maxPresets
+      const briefCountText = briefRows.length ? (briefRows.length + ' 个预设') : '未设预设 · 可自由写'
+      const saveBriefRows = async (nextRows, successMsg) => {
+        if (briefSaving) return { ok: false, canceled: true }
+        const check = validateBriefPresets(nextRows)
+        if (!check.ok) return { ok: false, error: check.error }
+        setBriefSaving(true)
+        let r
+        try { r = await postUi('set_brief_presets', { presets: check.value }) }
+        catch (e) { r = { ok: false, error: msgOf(e) } }
+        if (!mountedRef.current) return { ok: false, canceled: true }
+        if (!r.ok) { setBriefSaving(false); return { ok: false, error: r.error || '未知错误' } }
+        const savedRaw = r.data && r.data.briefPresets
+        const saved = normalizeBriefPresets(Array.isArray(savedRaw) ? savedRaw : check.value)
+        setBriefRows(briefRowsOf(saved))
+        if (typeof props.onBriefPresetsPatch === 'function') props.onBriefPresetsPatch(saved)
+        if (typeof props.onNotice === 'function') props.onNotice('success', successMsg)
+        setBriefSaving(false)
+        if (typeof props.onRefresh === 'function') {
+          try {
+            const p = props.onRefresh()
+            if (p && typeof p.catch === 'function') p.catch(() => { /* 快照刷新失败由上层提示，不影响保存成功 */ })
+          } catch (e) { /* 刷新失败不影响保存成功 */ }
+        }
+        return { ok: true, saved }
+      }
+      const openEditBrief = () => {
+        if (briefSaving || !activeBrief) return
+        setBriefModal({ mode: 'edit', draft: { ...activeBrief } })
+        setBriefModalError(null)
+      }
+      const openAddBrief = () => {
+        if (briefSaving || briefRows.length >= BRIEF_PRESET_LIMITS.maxPresets) return
+        setBriefModal({ mode: 'add', draft: { id: nextCustomPresetId(briefRows), name: '', when: '', prompt: '' } })
+        setBriefModalError(null)
+      }
+      const closeBriefModal = () => {
+        if (briefSaving) return
+        setBriefModal(null)
+        setBriefModalError(null)
+      }
+      const setBriefDraftField = (key, value) => {
+        setBriefModal((prev) => (prev ? Object.assign({}, prev, { draft: Object.assign({}, prev.draft, { [key]: value }) }) : prev))
+        if (briefModalError) setBriefModalError(null)
+      }
+      const saveBriefModal = async () => {
+        if (briefSaving || !briefModal) return
+        const d = briefModal.draft
+        const check = validateBriefPresets([{ id: d.id, name: d.name, when: d.when, prompt: d.prompt }])
+        if (!check.ok) { setBriefModalError(check.error); return }
+        const clean = check.value[0]
+        const mode = briefModal.mode
+        let nextRows
+        if (mode === 'add') {
+          if (briefRows.length >= BRIEF_PRESET_LIMITS.maxPresets) { setBriefModalError('最多 ' + BRIEF_PRESET_LIMITS.maxPresets + ' 个预设'); return }
+          if (briefRows.some((p) => p.id === clean.id)) { setBriefModalError('预设 id 已存在，请关闭后重试'); return }
+          nextRows = briefRows.concat([clean])
+        } else {
+          if (!briefRows.some((p) => p.id === clean.id)) { setBriefModalError('这个预设已不存在，请关闭后重试'); return }
+          nextRows = briefRows.map((p) => (p.id === clean.id ? clean : p))
+        }
+        setBriefModalError(null)
+        if (briefError) setBriefError(null)
+        const res = await saveBriefRows(nextRows, mode === 'add' ? '简报预设已新增' : '简报预设已保存')
+        if (!mountedRef.current) return
+        if (!res.ok) {
+          if (!res.canceled) setBriefModalError('保存失败：' + (res.error || '未知错误'))
+          return
+        }
+        setBriefOpenId(clean.id)
+        setBriefModal(null)
+        setBriefModalError(null)
+      }
+      const removeBriefPreset = async (id) => {
+        if (briefSaving) return
+        const nextRows = briefRows.filter((p) => p.id !== id)
+        if (briefError) setBriefError(null)
+        const res = await saveBriefRows(nextRows, '简报预设已删除')
+        if (!mountedRef.current) return
+        if (!res.ok) {
+          if (!res.canceled) setBriefError('删除失败：' + (res.error || '未知错误'))
+          return
+        }
+        setBriefOpenId((cur) => (cur === id ? null : cur))
+      }
+      const restoreDefaultBriefPresets = async () => {
+        if (briefSaving) return
+        if (briefError) setBriefError(null)
+        setBriefModal(null)
+        setBriefModalError(null)
+        const res = await saveBriefRows(briefRowsOf(defaultBriefPresets()), '已恢复默认简报预设')
+        if (!mountedRef.current) return
+        if (!res.ok) {
+          if (!res.canceled) setBriefError('恢复默认失败：' + (res.error || '未知错误'))
+          return
+        }
+        setBriefOpenId(null)
+      }
+      const briefErrorBlock = briefError ? h('div', { className: 'bl-err-text', role: 'alert' }, briefError) : null
+      const briefAddBtn = h('button', {
+        type: 'button',
+        className: 'bl-btn',
+        disabled: briefSaving || briefAtLimit,
+        title: briefAtLimit ? ('最多 ' + BRIEF_PRESET_LIMITS.maxPresets + ' 个预设') : '新增一个简报预设（弹窗里填写并保存）',
+        onClick: openAddBrief,
+      }, '＋ 新增')
+      const briefBar = briefRows.length
+        ? h('div', { className: 'bl-brief-bar' },
+            h('select', {
+              id: 'bl-brief-pick',
+              className: 'bl-select bl-brief-select',
+              value: activeBrief ? activeBrief.id : '',
+              disabled: briefSaving,
+              'aria-label': '选择简报预设',
+              title: '选择要编辑或删除的简报预设',
+              onChange: (e) => setBriefOpenId(e && e.target ? String(e.target.value) : null),
+            }, briefRows.map((p) => h('option', { key: p.id, value: p.id }, p.name || '未命名预设'))),
+            h('button', { type: 'button', className: 'bl-btn', disabled: briefSaving || !activeBrief, title: '在弹窗里编辑当前选中的预设', onClick: openEditBrief }, '编辑'),
+            briefAddBtn,
+            h('button', {
+              type: 'button',
+              className: 'bl-btn danger',
+              disabled: briefSaving || !activeBrief,
+              title: '删除当前选中的预设（立即保存）',
+              'aria-label': '删除当前选中的预设',
+              onClick: () => { if (activeBrief) removeBriefPreset(activeBrief.id) },
+            }, '删除'))
+        : h('div', { className: 'bl-brief-empty' },
+            h('div', null, '还没有简报预设，写简报时可以直接自由写。'),
+            h('div', { className: 'bl-brief-empty-actions' }, briefAddBtn))
+      const briefModalEl = briefModal
+        ? h('div', {
+            className: 'bl-brief-modal-backdrop',
+            onMouseDown: (e) => { if (e && e.target === e.currentTarget) closeBriefModal() },
+          },
+          h('div', {
+            className: 'bl-brief-modal',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': briefModal.mode === 'add' ? '新增简报预设' : '编辑简报预设',
+            tabIndex: -1,
+            onKeyDown: (e) => { if (e && e.key === 'Escape') closeBriefModal() },
+          },
+            h('div', { className: 'bl-brief-modal-head' },
+              h('h3', { className: 'bl-brief-modal-title' }, briefModal.mode === 'add' ? '新增简报预设' : '编辑简报预设'),
+              h('span', { className: 'bl-brief-id bl-mono', title: '预设 id（只读）：写简报时用它指定预设' }, briefModal.draft.id)),
+            (() => {
+              const d = briefModal.draft
+              const onInput = (key) => (e) => setBriefDraftField(key, e && e.target ? String(e.target.value) : '')
+              return h('div', { className: 'bl-brief-fields' },
+                h('div', { className: 'bl-brief-field' },
+                  h('label', { className: 'bl-frame-label', htmlFor: 'bl-brief-modal-name' }, '名称'),
+                  h('input', {
+                    id: 'bl-brief-modal-name', className: 'bl-num-input bl-brief-input', type: 'text', value: d.name,
+                    placeholder: '例如：深度观后感', disabled: briefSaving, onChange: onInput('name'),
+                  })),
+                h('div', { className: 'bl-brief-field' },
+                  h('label', { className: 'bl-frame-label', htmlFor: 'bl-brief-modal-when' }, '适用场景（可选）'),
+                  h('input', {
+                    id: 'bl-brief-modal-when', className: 'bl-num-input bl-brief-input', type: 'text', value: d.when,
+                    placeholder: '什么样的视频或什么时候适合用这个预设', disabled: briefSaving, onChange: onInput('when'),
+                  })),
+                h('div', { className: 'bl-brief-field' },
+                  h('label', { className: 'bl-frame-label', htmlFor: 'bl-brief-modal-prompt' }, '写作提示'),
+                  h('textarea', {
+                    id: 'bl-brief-modal-prompt', className: 'bl-brief-textarea', rows: 6, value: d.prompt,
+                    placeholder: '给模型的写作要求：风格、结构、要交代的证据边界……', disabled: briefSaving, onChange: onInput('prompt'),
+                  })))
+            })(),
+            briefModalError ? h('div', { className: 'bl-err-text', role: 'alert' }, briefModalError) : null,
+            h('div', { className: 'bl-brief-modal-actions' },
+              h('span', { className: 'bl-brief-modal-hint' }, briefModal.mode === 'add' ? '保存后只新增这一项' : '保存后只更新这一项'),
+              h('button', { type: 'button', className: 'bl-btn', disabled: briefSaving, onClick: closeBriefModal }, '取消'),
+              h('button', { type: 'button', className: 'bl-btn primary', disabled: briefSaving, onClick: saveBriefModal }, briefSaving ? '保存中…' : '保存'))))
+        : null
+      const briefCard = h('section', { className: 'bl-card' },
+        h('div', { className: 'bl-card-head' },
+          h('h2', { className: 'bl-card-title' }, '简报格式预设'),
+          h('span', { className: 'bl-pill ' + 'idle' }, briefSaving ? '保存中…' : briefCountText)),
+        h('p', { className: 'bl-desc' }, '看片后可按内容挑一个预设写简报，也可以不选预设自由写。选择某个预设后，点「编辑」在弹窗里修改；保存只保存当前这一项，新增和删除也立即生效。'),
+        briefBar,
+        briefErrorBlock,
+        h('div', { className: 'bl-brief-actions' },
+          h('button', { type: 'button', className: 'bl-btn', disabled: briefSaving, title: '把 4 个内置预设填回下拉（立即保存，会覆盖当前预设列表）', onClick: restoreDefaultBriefPresets }, '恢复默认')),
+        briefModalEl)
       return h(React.Fragment, null,
         pickerCard,
         framePrefsCard,
+        watchPrefsCard,
+        briefCard,
 
         // ---------------- B 站账号 ----------------
         h('section', { className: 'bl-card' },
@@ -2018,6 +2543,8 @@ window.__ModuleLoader__.load({
       const noticeIdRef = useRef(0)
       const authGenRef = useRef(0) // 登录态本地修正代次（logout / login_status / 扫码成功），防止旧快照覆盖新的登录态
       const frameGenRef = useRef(0) // 取帧设置本地修正代次（set_frame_prefs 保存成功），防止旧的快照响应覆盖刚保存的设置
+      const watchGenRef = useRef(0) // 看片设置本地修正代次（set_watch_prefs 保存成功），防止旧的快照响应覆盖刚保存的设置
+      const briefGenRef = useRef(0) // 简报格式预设本地修正代次（set_brief_presets 保存成功），防止旧的快照响应覆盖刚保存的预设
       const modalSeqRef = useRef(0) // 每次打开「转发」弹窗递增：作为 key 保证换一个视频转发时弹窗状态重置
 
       // ---- 页面级提示条（错误常驻，成功/信息 4.5 秒后自动收起）----
@@ -2043,12 +2570,32 @@ window.__ModuleLoader__.load({
         setSnap((prev) => (prev ? Object.assign({}, prev, { framePrefs: next }) : prev))
       }, [])
 
+      // ---- 立即把自适应看片设置写入当前 snapshot（只改 watchPrefs 字段，先规范化兜底）----
+      // 用于：设置页保存成功后立即回显；之后 5 秒轮询 / 主动刷新仍会用宿主快照重新校准。
+      const applyWatchPrefsPatch = useCallback((prefs) => {
+        if (!prefs) return
+        watchGenRef.current += 1
+        const next = normalizeWatchPrefs(prefs)
+        setSnap((prev) => (prev ? Object.assign({}, prev, { watchPrefs: next }) : prev))
+      }, [])
+
+      // ---- 立即把简报格式预设写入当前 snapshot（只改 briefPresets 字段，先规范化兜底）----
+      // 用于：设置页保存成功后立即回显；之后 5 秒轮询 / 主动刷新仍会用宿主快照重新校准。
+      const applyBriefPresetsPatch = useCallback((presets) => {
+        if (!Array.isArray(presets)) return
+        briefGenRef.current += 1
+        const next = normalizeBriefPresets(presets)
+        setSnap((prev) => (prev ? Object.assign({}, prev, { briefPresets: next }) : prev))
+      }, [])
+
       // ---- 拉取 snapshot：同一时刻只允许一个请求；期间有人要求刷新则结束后补拉一次 ----
       const loadSnapshot = useCallback(async () => {
         if (inflightRef.current) { pendingRefreshRef.current = true; return false }
         const ac = new AbortController()
         const authGenAtStart = authGenRef.current
         const frameGenAtStart = frameGenRef.current
+        const watchGenAtStart = watchGenRef.current
+        const briefGenAtStart = briefGenRef.current
         inflightRef.current = ac
         if (liveRef.current) setRefreshing(true)
         let ok = false
@@ -2061,8 +2608,10 @@ window.__ModuleLoader__.load({
             setSnap((prev) => {
               const authStale = !!prev && authGenAtStart !== authGenRef.current
               const frameStale = !!prev && frameGenAtStart !== frameGenRef.current
-              if (authStale || frameStale) {
-                // 请求发出后本地又修正过登录态（退出 / 检查 / 扫码成功）或取帧设置（保存成功）：
+              const watchStale = !!prev && watchGenAtStart !== watchGenRef.current
+              const briefStale = !!prev && briefGenAtStart !== briefGenRef.current
+              if (authStale || frameStale || watchStale || briefStale) {
+                // 请求发出后本地又修正过登录态（退出 / 检查 / 扫码成功）或取帧 / 看片 / 简报预设（保存成功）：
                 // 这份快照里对应字段可能还是旧的，保留本地修正；其余字段照常更新
                 const next = Object.assign({}, r.data)
                 if (authStale) {
@@ -2071,6 +2620,8 @@ window.__ModuleLoader__.load({
                   next.accountPending = prev.accountPending
                 }
                 if (frameStale) next.framePrefs = normalizeFramePrefs(prev.framePrefs)
+                if (watchStale) next.watchPrefs = normalizeWatchPrefs(prev.watchPrefs)
+                if (briefStale) next.briefPresets = normalizeBriefPresets(prev.briefPresets)
                 return next
               }
               return r.data
@@ -2279,6 +2830,8 @@ window.__ModuleLoader__.load({
           onOpenLogin: () => setModal({ type: 'login' }),
           onAuthPatch: applyAuthPatch,
           onFramePrefsPatch: applyFramePrefsPatch,
+          onWatchPrefsPatch: applyWatchPrefsPatch,
+          onBriefPresetsPatch: applyBriefPresetsPatch,
           loginNonce: loginNonce,
         })
       }
@@ -2412,6 +2965,34 @@ window.__ModuleLoader__.load({
       '.bl-num-input:focus{border-color:var(--dsw-alias-brand-primary)}',
       '.bl-num-input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}',
       '.bl-num-input:disabled{opacity:.6;cursor:not-allowed}',
+      // ---- 自适应看片（分组数字输入） ----
+      '.bl-watch-groups{margin-top:2px}',
+      '.bl-watch-group{min-width:0}',
+      '.bl-watch-group-title{margin:12px 0 0;font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary);line-height:1.6}',
+      '.bl-watch-group .bl-frame-fields{margin-top:4px;gap:10px 18px;align-items:flex-start}',
+      '.bl-watch-hint{max-width:230px;font-size:11.5px;color:var(--dsw-alias-label-secondary);line-height:1.55;overflow-wrap:anywhere}',
+      // ---- 简报格式预设（下拉框选一个；下面只显示当前选中项的编辑区） ----
+      '.bl-brief-id{font-weight:500;font-size:11px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border-radius:999px;padding:1px 7px;font-family:var(--dsw-font-mono,ui-monospace,monospace)}',
+      '.bl-brief-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}',
+      '.bl-brief-select{flex:1 1 220px;width:auto;min-width:170px;max-width:360px}',
+      '.bl-brief-bar .bl-btn{flex:0 0 auto;white-space:nowrap}',
+      '.bl-brief-modal-backdrop{position:fixed;inset:0;z-index:2000;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(0,0,0,.42)}',
+      '.bl-brief-modal{width:min(620px,100%);max-height:calc(100vh - 36px);overflow:auto;padding:16px 18px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 18px 48px rgba(0,0,0,.28)}',
+      '.bl-brief-modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}',
+      '.bl-brief-modal-title{margin:0;font-size:14px;font-weight:600}',
+      '.bl-brief-modal .bl-brief-fields{margin-top:0}',
+      '.bl-brief-modal-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:14px}',
+      '.bl-brief-modal-hint{margin-right:auto;font-size:11.5px;color:var(--dsw-alias-label-secondary);line-height:1.5}',
+      '.bl-brief-fields{display:flex;flex-direction:column;gap:8px;margin-top:8px;min-width:0}',
+      '.bl-brief-field{display:flex;flex-direction:column;gap:4px;min-width:0}',
+      '.bl-brief-input{width:100%;max-width:100%}',
+      '.bl-brief-textarea{display:block;width:100%;max-width:100%;min-height:96px;resize:vertical;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2);border-radius:7px;padding:7px 10px;font:inherit;font-size:13px;line-height:1.6;outline:none}',
+      '.bl-brief-textarea:focus{border-color:var(--dsw-alias-brand-primary)}',
+      '.bl-brief-textarea:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}',
+      '.bl-brief-textarea:disabled{opacity:.6;cursor:not-allowed}',
+      '.bl-brief-empty{margin-top:10px;padding:18px 14px;text-align:center;border:1px dashed var(--dsw-alias-border-l2);border-radius:9px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font-size:12.5px;line-height:1.7;overflow-wrap:anywhere}',
+      '.bl-brief-empty-actions{display:flex;justify-content:center;margin-top:8px}',
+      '.bl-brief-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}',
       '.bl-status-line{margin-top:9px;font-size:12.5px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;line-height:1.6}',
       '.bl-inline-err{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;padding:8px 11px;border:1px solid var(--dsw-alias-state-error-primary);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-state-error-primary);font-size:12.5px;line-height:1.6}',
       '.bl-inline-err-main{min-width:0;overflow-wrap:anywhere;flex:1 1 180px}',
@@ -2511,7 +3092,7 @@ window.__ModuleLoader__.load({
       '.bl-fwd-note{margin-top:8px;padding:9px 11px;border:1px solid var(--dsw-alias-state-warn-primary);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-state-warn-primary);font-size:12.5px;line-height:1.65}',
       '.bl-preview{padding:9px 11px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-2);font-size:12.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word;user-select:text;color:var(--dsw-alias-label-primary)}',
       // ---- 窄屏适配 ----
-      '@media (max-width:640px){.bl-root{padding:18px 16px 44px}.bl-thumb{flex-basis:104px;width:104px}.bl-row-main{flex-basis:140px}.bl-row-actions{flex-direction:row;flex-basis:100%;justify-content:flex-end;align-items:center;border-top:1px solid var(--dsw-alias-border-l1);padding-top:8px}.bl-row-actions .bl-icon-btn{align-self:auto}.bl-backdrop{padding:14px}.bl-check-row{flex-wrap:wrap}.bl-check-status{margin-left:24px}}',
+      '@media (max-width:640px){.bl-root{padding:18px 16px 44px}.bl-thumb{flex-basis:104px;width:104px}.bl-row-main{flex-basis:140px}.bl-row-actions{flex-direction:row;flex-basis:100%;justify-content:flex-end;align-items:center;border-top:1px solid var(--dsw-alias-border-l1);padding-top:8px}.bl-row-actions .bl-icon-btn{align-self:auto}.bl-backdrop{padding:14px}.bl-check-row{flex-wrap:wrap}.bl-check-status{margin-left:24px}.bl-brief-item{padding:10px}.bl-brief-actions .bl-brief-save{margin-left:0}}',
     ].join('\n')
 
     return {
